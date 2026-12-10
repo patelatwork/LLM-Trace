@@ -167,7 +167,9 @@ def compare(
         for name, kind, direction, b, c in raw
     ]
     # Holm across the quality metrics: many evaluators must not mean many false alarms.
-    quality = [i for i, t in enumerate(tested) if t[1] == "quality"]
+    # Metrics where no task changed (p = 1 by construction) cannot be significant, so
+    # they are left out of the family instead of diluting the others.
+    quality = [i for i, t in enumerate(tested) if t[1] == "quality" and t[3].diff_count]
     adjusted = dict(zip(quality, stats.holm([tested[i][3].p_value for i in quality]), strict=True))
     metrics = [
         MetricComparison(
@@ -181,6 +183,14 @@ def compare(
         for i, (name, kind, direction, stat) in enumerate(tested)
     ]
     regressions, fixes = _task_changes(shared, b_tasks, c_tasks)
+    overall = tested[0][3]
+    needed = stats.min_changes_for(alpha)
+    if 0 < overall.diff_count < needed:
+        warnings.append(
+            f"only {overall.diff_count} task(s) changed outcome; at least {needed} must "
+            f"change for any difference to be significant at alpha={alpha:g}. Add tasks or "
+            "repeats for a conclusive comparison"
+        )
     return Comparison(
         baseline=baseline,
         candidate=candidate,

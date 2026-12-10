@@ -281,7 +281,10 @@ def contains(
         needles = text if text is not None else _pick(expected, key)
         if needles is None:
             raise ValueError("no text given and task has no expected value")
-        items = [needles] if isinstance(needles, str) else [_text(n) for n in needles]
+        if isinstance(needles, (list, tuple, set)):
+            items = [_text(n) for n in needles]
+        else:  # a string, or any scalar such as a number
+            items = [_text(needles)]
         haystack = _text(_pick(output, key))
         if not case_sensitive:
             haystack = haystack.casefold()

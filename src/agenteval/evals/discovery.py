@@ -6,8 +6,10 @@ import hashlib
 import importlib
 import importlib.util
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from types import ModuleType
+from typing import Any, cast
 
 from agenteval.evals.runner import Eval
 
@@ -27,11 +29,11 @@ def discover(target: str) -> list[Eval]:
         files = sorted({*path.rglob("eval_*.py"), *path.rglob("*_eval.py")})
         if not files:
             raise DiscoveryError(f"no eval_*.py or *_eval.py files under {path}")
-        found = [e for f in files for e in _evals_in(_load_file(f))]
+        found = [_tag(e, f) for f in files for e in _evals_in(_load_file(f))]
     elif path.suffix == ".py" or path.is_file():
         if not path.is_file():
             raise DiscoveryError(f"file not found: {path}")
-        found = _evals_in(_load_file(path))
+        found = [_tag(e, path) for e in _evals_in(_load_file(path))]
     else:
         module_name, _, attr = target.partition(":")
         try:
@@ -47,6 +49,45 @@ def discover(target: str) -> list[Eval]:
     if not found:
         raise DiscoveryError(f"no agenteval.Eval objects defined in {target}")
     return found
+
+
+def _tag(ev: Eval, path: Path) -> Eval:
+    if ev.source is None:
+        ev.source = str(path.resolve())
+    return ev
+
+
+def load_callable(ref: str) -> Callable[..., Any]:
+    """``file.py:name`` or ``module:name``; an :class:`Eval` resolves to its agent."""
+    target, sep, attr = ref.rpartition(":")
+    if not sep or not target or not attr:
+        raise DiscoveryError(f"expected file.py:name or module:name, got {ref!r}")
+    if target.endswith(".py"):
+        path = Path(target)
+        if not path.is_file():
+            raise DiscoveryError(f"file not found: {path}")
+        module = _load_file(path)
+    else:
+        try:
+            module = importlib.import_module(target)
+        except ImportError as exc:
+            raise DiscoveryError(f"cannot import {target!r}: {exc}") from exc
+    obj = getattr(module, attr, None)
+    if isinstance(obj, Eval):
+        return obj.agent
+    if not callable(obj):
+        raise DiscoveryError(f"{ref} is not a function or agenteval.Eval")
+    return cast("Callable[..., Any]", obj)
+
+
+def agent_for_experiment(source: str, eval_name: str) -> Callable[..., Any]:
+    """Re-load the eval file an experiment ran from and return that eval's agent."""
+    if not Path(source).is_file():
+        raise DiscoveryError(f"the eval file {source} no longer exists; pass --agent")
+    for ev in discover(source):
+        if ev.name == eval_name:
+            return ev.agent
+    raise DiscoveryError(f"{source} no longer defines an eval named {eval_name!r}; pass --agent")
 
 
 def _evals_in(module: ModuleType) -> list[Eval]:

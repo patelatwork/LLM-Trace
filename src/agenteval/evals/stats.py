@@ -52,6 +52,15 @@ class PairedResult:
     ci_low: float
     ci_high: float
     p_value: float
+    diff_count: int = 0  # pairs that differ at all
+
+
+def min_changes_for(alpha: float) -> int:
+    """Fewest differing pairs for which a two-sided sign-flip test can reach ``alpha``."""
+    k = 1
+    while 2 * 0.5**k >= alpha:
+        k += 1
+    return k
 
 
 EXACT_MAX = 16  # enumerate all 2**n sign flips up to this many non-zero differences
@@ -89,6 +98,7 @@ def paired_test(
         ci_low=low,
         ci_high=high,
         p_value=sign_flip_p(diffs, n_perm=n_perm, rng=rng),
+        diff_count=sum(abs(d) > 1e-12 for d in diffs),
     )
 
 

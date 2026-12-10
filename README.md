@@ -3,7 +3,7 @@
 Evaluation and observability for LLM agents: span-tree tracing, deterministic replay,
 statistical regression gating, and mutation testing of the eval suite itself.
 
-> Status: tracing, the eval runner, and regression gating for CI are done. See the roadmap below.
+> Status: tracing, the eval runner, regression gating for CI, and replay are done. See the roadmap below.
 
 ## Quickstart: your first eval in two minutes
 
@@ -116,7 +116,10 @@ Latency and cost are gated only when you set `--max-latency-increase` /
 repeats, a paired bootstrap confidence interval, and an exact (Monte Carlo above 16
 changed tasks) sign-flip test, which equals McNemar's exact test for one repeat. The
 p-values are Holm-adjusted across evaluators so that many evaluators don't cause
-false alarms. Everything is seeded, so results are reproducible.
+false alarms. Metrics where no task changed are left out of that correction. Everything
+is seeded, so results are reproducible. Small suites can't show significance:
+a two-sided test at 0.05 needs at least 6 tasks that changed outcome, and `compare`
+warns when there are fewer.
 
 ### In CI
 
@@ -133,6 +136,43 @@ baseline yet is reported, not failed.
 [`examples/ci/agenteval.yml`](examples/ci/agenteval.yml) is a complete workflow: it
 stores the baseline from `main` as an artifact, gates every PR against it, and keeps one
 up-to-date PR comment with the comparison.
+
+## Replay
+
+Every traced run can be re-executed with the results of its tool and LLM calls served
+from the recording. This isolates one part of the agent: change a prompt and replay
+with the tools frozen, and any change in the score comes from the LLM alone, not from a
+search index or database that moved underneath.
+
+```bash
+agenteval run evals --replay previous --baseline previous   # re-run the last experiment with
+                                                            # tools frozen, then compare
+agenteval replay <run> --mode frozen-all     # deterministic, free re-run of one run
+agenteval replay <run> --list                # numbered tool/LLM steps of a run
+agenteval replay <run> --mode fork --fork-at 3   # recorded up to step 3, live after
+agenteval diff <run-a> <run-b>               # where two runs' calls diverge
+```
+
+| Mode | Served from the recording | Runs live |
+|---|---|---|
+| `frozen-tools` (default) | `@tool` calls | LLM calls |
+| `frozen-all` | `@tool` calls and `@trace(kind=SpanKind.LLM)` calls | nothing that was recorded |
+| `fork --fork-at N` | the first N tool/LLM calls | everything from step N on |
+
+Calls are matched by tool name and a canonical hash of their arguments (minus
+`hash_exclude` fields), so they don't have to happen in the same order. A call
+replay has no recording for runs live if its tool is `READ_ONLY`. A `SIDE_EFFECTING`
+tool with no recording **raises `ReplayMissError` instead of running**, so a replay never
+sends a real email or writes to a database by accident. A call that raised when recorded
+raises `RecordedError` again. Recorded outputs are converted back to the function's
+return annotation (tuples, dataclasses, pydantic models) with pydantic. Outputs that had
+no faithful JSON form, and tools with `capture_output=False`, run live.
+
+To make your model calls replayable in `frozen-all`, put each one in a function
+decorated with `@agenteval.trace(kind=SpanKind.LLM)`. Replay can only serve calls that
+go through `@tool` or `@trace`. LangGraph's built-in chat-model and tool calls are traced
+through callbacks, which can't replace a result, so wrap the function inside a LangChain
+tool with `@agenteval.tool` to make it replayable.
 
 ## Tracing
 
@@ -181,6 +221,9 @@ with agenteval.run():
 | `agenteval run ... --baseline REF` | Also compare with a baseline (`previous`, a `.json` file, or an experiment) and gate; plus `-o results.json`, `--markdown FILE`, `--max-drop`, `--alpha`, `--max-cost-increase`, `--max-latency-increase` |
 | `agenteval compare BASE [CAND]` | Paired comparison of two experiments: metrics, CIs, p-values, regressed/fixed tasks |
 | `agenteval gate BASE [CAND]` | The same, exiting 1 on a significant regression (`--overall-only` to ignore per-evaluator drops) |
+| `agenteval run ... --replay REF` | Re-run each task against its recorded run in experiment `REF` (`previous`, id or name); `--mode`, `--fork-at` |
+| `agenteval replay RUN` | Re-run one recorded run (`--mode`, `--fork-at`, `--list`, `--agent file.py:name`) and report divergence |
+| `agenteval diff RUN_A RUN_B` | Line up two runs' tool/LLM calls and show where they diverge |
 | `agenteval experiments` | Recent experiments with their pass rates |
 | `agenteval report [EXP] [--json]` | Summary and failures of an experiment (id, id prefix, name or `latest`); `--json` output works as a baseline file |
 | `agenteval runs` | Recent individual runs |
@@ -209,7 +252,7 @@ uv run mypy
 1. Tracing, schema and migrations, `agenteval show` (done)
 2. `agenteval run`, suites, deterministic and trajectory evaluators (done); Text-to-SQL
    agent on Spider as a worked example (pending)
-3. Replay engine (frozen-tools / frozen-all / fork-at-step) and divergence tracking
+3. Replay engine (frozen-tools / frozen-all / fork-at-step) and divergence tracking (done)
 4. Paired statistics, `compare`, `gate`, PR-comment GitHub Action (done)
 5. LLM judge, human labels, `calibrate` (Cohen's kappa)
 6. Mutation harness: detection rate and false-positive rate

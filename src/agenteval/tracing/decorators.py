@@ -11,6 +11,7 @@ from typing import Any, ParamSpec, TypeVar, cast, overload
 from agenteval.tracing import semconv
 from agenteval.tracing.context import ActiveSpan, span
 from agenteval.tracing.hashing import input_hash
+from agenteval.tracing.replay import RecordedError, current_session, mark_span, restore
 from agenteval.tracing.schema import SpanKind, ToolPolicy
 from agenteval.tracing.serialize import NotSerializableError
 
@@ -39,6 +40,8 @@ class _Options:
     hash_input: bool = False
     hash_exclude: tuple[str, ...] = ()
     attributes: dict[str, Any] = field(default_factory=dict)
+    replayable: bool = False
+    policy: ToolPolicy | None = None
 
 
 @overload
@@ -53,6 +56,7 @@ def trace(
     kind: SpanKind = SpanKind.AGENT_STEP,
     capture_input: bool = True,
     capture_output: bool = True,
+    replayable: bool | None = None,
 ) -> Callable[[Callable[P, R]], Callable[P, R]]: ...
 
 
@@ -63,11 +67,18 @@ def trace(
     kind: SpanKind = SpanKind.AGENT_STEP,
     capture_input: bool = True,
     capture_output: bool = True,
+    replayable: bool | None = None,
 ) -> Callable[P, R] | Callable[[Callable[P, R]], Callable[P, R]]:
     """Record each call of the decorated function as a span.
 
     Usable bare (``@trace``) or configured (``@trace("plan", kind=SpanKind.CHAIN)``).
+    ``kind=SpanKind.LLM`` functions are *replayable* by default: their inputs are hashed
+    so ``frozen-all`` replay can serve their recorded outputs. Wrap your model call in
+    one to make it replayable.
     """
+    is_replayable = kind is SpanKind.LLM if replayable is None else replayable
+    if is_replayable and kind not in (SpanKind.LLM, SpanKind.TOOL):
+        raise ValueError("only LLM and tool spans can be replayable")
 
     def decorate(func: Callable[P, R]) -> Callable[P, R]:
         name = func_or_name if isinstance(func_or_name, str) else func.__qualname__
@@ -78,6 +89,8 @@ def trace(
                 kind=kind,
                 capture_input=capture_input,
                 capture_output=capture_output,
+                hash_input=is_replayable,
+                replayable=is_replayable,
             ),
         )
 
@@ -111,6 +124,8 @@ def tool(
                 capture_output=capture_output,
                 hash_input=True,
                 hash_exclude=spec.hash_exclude,
+                replayable=True,
+                policy=spec.policy,
                 attributes={
                     semconv.GEN_AI_OPERATION_NAME: semconv.OP_EXECUTE_TOOL,
                     semconv.GEN_AI_TOOL_NAME: spec.name,
@@ -141,6 +156,9 @@ def _wrap(func: Callable[P, R], opts: _Options) -> Callable[P, R]:
         async def async_wrapper(*args: P.args, **kwargs: P.kwargs) -> Any:
             with span(opts.name, opts.kind, **opts.attributes) as active:
                 _on_start(active, signature, args, kwargs, opts)
+                served = _from_recording(active, opts, func)
+                if served is not _LIVE:
+                    return served
                 result = await async_func(*args, **kwargs)
                 if opts.capture_output:
                     active.set_output(result)
@@ -152,6 +170,9 @@ def _wrap(func: Callable[P, R], opts: _Options) -> Callable[P, R]:
     def wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
         with span(opts.name, opts.kind, **opts.attributes) as active:
             _on_start(active, signature, args, kwargs, opts)
+            served = _from_recording(active, opts, func)
+            if served is not _LIVE:
+                return cast("R", served)
             result = func(*args, **kwargs)
             if opts.capture_output:
                 active.set_output(result)
@@ -167,6 +188,8 @@ def _on_start(
     kwargs: dict[str, Any],
     opts: _Options,
 ) -> None:
+    if not opts.capture_output:
+        active.set_attribute(semconv.AGENTEVAL_OUTPUT_CAPTURED, False)
     if not (opts.capture_input or opts.hash_input):
         return
     try:
@@ -182,3 +205,23 @@ def _on_start(
             active.input_hash = input_hash(arguments, exclude=opts.hash_exclude)
         except NotSerializableError as exc:
             active.add_event(semconv.AGENTEVAL_HASH_ERROR_EVENT, reason=str(exc))
+
+
+_LIVE: Any = object()
+
+
+def _from_recording(active: ActiveSpan, opts: _Options, func: Callable[..., Any]) -> Any:
+    """Under replay, the recorded result for this call, or ``_LIVE`` to execute it."""
+    if not opts.replayable:
+        return _LIVE
+    session = current_session()
+    if session is None:
+        return _LIVE
+    position, served = session.lookup(opts.kind, opts.name, active.input_hash, opts.policy)
+    mark_span(active, position, served)
+    if served is None:
+        return _LIVE
+    if served.error is not None:
+        raise RecordedError(served.error)
+    active.set_output(served.output)
+    return restore(served.output, func)

@@ -178,3 +178,8 @@ def test_trajectory_evaluators():
     assert not evals.tool_not_called("search").evaluate(ctx).passed
     assert evals.max_llm_calls(1).evaluate(ctx).passed
     assert not evals.max_llm_calls(0).evaluate(ctx).passed
+
+
+def test_contains_with_non_string_expected():
+    assert evals.contains().evaluate(_ctx("total: 42 items", 42)).passed
+    assert not evals.contains().evaluate(_ctx("total: 41", 42)).passed

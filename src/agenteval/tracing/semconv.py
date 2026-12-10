@@ -38,3 +38,7 @@ AGENTEVAL_COST_USD = "agenteval.usage.cost_usd"
 AGENTEVAL_LANGGRAPH_NODE = "agenteval.langgraph.node"
 AGENTEVAL_LANGGRAPH_STEP = "agenteval.langgraph.step"
 AGENTEVAL_HASH_ERROR_EVENT = "agenteval.input_hash_failed"
+AGENTEVAL_REPLAY_SOURCE = "agenteval.replay.source"  # "recorded" or "live"
+AGENTEVAL_REPLAY_STEP = "agenteval.replay.step"
+AGENTEVAL_REPLAY_OF_SPAN = "agenteval.replay.of_span"
+AGENTEVAL_OUTPUT_CAPTURED = "agenteval.output_captured"  # False when capture_output=False

@@ -7,6 +7,7 @@ import inspect
 import subprocess
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -19,9 +20,11 @@ from agenteval.evals.evaluators import (
     as_evaluator,
     run_evaluator,
 )
+from agenteval.evals.replay import ReplayPlan, replay_summary
 from agenteval.evals.results import ExperimentRecord, ExperimentResult, ScoreRecord, TaskResult
 from agenteval.evals.suite import Suite, Task, load_suite
 from agenteval.tracing.context import run, span
+from agenteval.tracing.replay import replaying
 from agenteval.tracing.schema import SpanKind
 from agenteval.tracing.sinks import MemorySink
 
@@ -50,6 +53,9 @@ class Eval:
     # ``agenteval run`` exits non-zero when the overall pass rate is below this.
     min_pass_rate: float | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
+    # Set by discovery: the file this eval was loaded from (lets `agenteval replay` find
+    # the agent again).
+    source: str | None = field(default=None, repr=False, compare=False)
 
     def run(self, **overrides: Any) -> ExperimentResult:
         """Run now. Keyword overrides go to :func:`evaluate` (e.g. ``limit=5``)."""
@@ -58,6 +64,7 @@ class Eval:
             "repeats": self.repeats,
             "concurrency": self.concurrency,
             "metadata": self.metadata,
+            "source": self.source,
         }
         options.update(overrides)
         return evaluate(self.name, data=self.data, agent=self.agent, **options)
@@ -77,11 +84,16 @@ def evaluate(
     store: bool = True,
     settings: Settings | None = None,
     on_result: OnResult | None = None,
+    replay: ReplayPlan | None = None,
+    source: str | None = None,
 ) -> ExperimentResult:
     """Run ``agent`` on each task ``repeats`` times, score each run, and return the results.
 
     With ``store=True`` (default) the suite, experiment, every run's trace and every score
     are written to the configured database, each run as soon as it finishes.
+
+    With ``replay`` (see :func:`agenteval.evals.replay.replay_plan`) each task re-runs
+    against its recorded run from an earlier experiment, e.g. with tools frozen.
     """
     if repeats < 1:
         raise ValueError("repeats must be >= 1")
@@ -115,6 +127,8 @@ def evaluate(
             "expected_runs": len(suite) * repeats,
             "git_dirty": git_dirty,
             "metadata": dict(metadata or {}),
+            **({"source": source} if source else {}),
+            **({"replay": replay.describe()} if replay is not None else {}),
         },
     )
 
@@ -132,7 +146,7 @@ def evaluate(
     results: list[TaskResult] = []
     with ThreadPoolExecutor(max_workers=concurrency, thread_name_prefix="agenteval") as pool:
         futures: dict[Future[_Outcome], tuple[Task, int]] = {
-            pool.submit(_run_one, record, suite, task, r, call, agent, scorers): (task, r)
+            pool.submit(_run_one, record, suite, task, r, call, agent, scorers, replay): (task, r)
             for task, r in jobs
         }
         try:
@@ -166,19 +180,28 @@ def _run_one(
     call: Callable[[Any], Any],
     agent: Agent,
     scorers: Sequence[Evaluator],
+    replay: ReplayPlan | None = None,
 ) -> _Outcome:
     sink = MemorySink()
     output: Any = None
+    recording = replay.for_task(task.id, repeat) if replay is not None else None
+    session = recording.session() if recording is not None else None
     block = run(
         name=f"{record.name}/{task.id}",
         sink=sink,
         experiment_id=record.experiment_id,
         task_id=suite.task_uuid(task),
         seed=repeat,
+        replay_of=recording.run_id if recording is not None else None,
+        replay_mode=replay.mode.value if replay is not None and recording is not None else None,
         metadata={"task": task.id, "repeat": repeat, "eval": record.name},
     )
     try:
-        with block, span(_qualname(agent).rsplit(".", 1)[-1], SpanKind.CHAIN) as root:
+        with (
+            block,
+            replaying(session) if session is not None else nullcontext(),
+            span(_qualname(agent).rsplit(".", 1)[-1], SpanKind.CHAIN) as root,
+        ):
             root.set_input(task.input)
             output = call(task.input)
             root.set_output(output)
@@ -187,6 +210,8 @@ def _run_one(
     assert block.record is not None
     run_record = block.record
     spans = sink.spans_for(run_record.run_id)
+    if recording is not None and session is not None:
+        run_record.metadata["replay"] = replay_summary(session, recording.spans, spans)
     ctx = EvalContext(
         task=task,
         output=output,

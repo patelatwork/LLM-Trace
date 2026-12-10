@@ -27,15 +27,19 @@ def lookup_capital(country: str) -> str | None:
     return CAPITALS.get(country.lower())
 
 
+@agenteval.trace(kind=SpanKind.LLM)
+def call_llm(prompt: str) -> str:
+    """A stand-in for a model call. Being @trace(kind=LLM) makes it replayable
+    (`agenteval replay <run> --mode frozen-all`). Record usage on the current span."""
+    agenteval.current_span().record_llm(
+        model="fake-model", input_tokens=25, output_tokens=2, cost_usd=0.00001
+    )
+    return prompt.rstrip("?").split()[-1]
+
+
 @agenteval.trace(kind=SpanKind.AGENT_STEP)
 def extract_country(question: str) -> str:
-    # A stand-in for an LLM call. With a real model, record usage like this:
-    with agenteval.span("fake-llm", SpanKind.LLM) as llm:
-        llm.set_input({{"messages": [{{"role": "user", "content": question}}]}})
-        country = question.rstrip("?").split()[-1]
-        llm.set_output(country)
-        llm.record_llm(model="fake-model", input_tokens=25, output_tokens=2, cost_usd=0.00001)
-    return country
+    return call_llm(question)
 
 
 def answer(question: str) -> str:

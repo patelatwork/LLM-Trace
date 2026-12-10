@@ -212,3 +212,23 @@ def test_load_experiment_from_database(env_settings):
     stored = evaluate("db", data=DATA[:3], agent=good, evaluators=[exact_match()])
     loaded = load_experiment("db")
     assert loaded.experiment.experiment_id == stored.experiment.experiment_id
+
+
+def test_unchanged_evaluators_do_not_dilute_holm():
+    from agenteval.evals import contains, max_latency, numeric_close
+
+    many = [exact_match(), no_error(), max_latency(10_000), contains(), numeric_close()]
+    comp = compare(_exp(good, evaluators=many), _exp(broken_third, evaluators=many))
+    overall = comp.metric(OVERALL)
+    # Only metrics where some task changed join the Holm family (overall, exact_match,
+    # contains, numeric_close), not the always-passing ones.
+    assert overall.p_adjusted == pytest.approx(4 * overall.stat.p_value)
+    assert comp.metric("no_error").p_adjusted == 1.0
+
+
+def test_underpowered_comparison_warns():
+    small = DATA[:5]
+    comp = compare(_exp(good, data=small), _exp(lambda i: -1, data=small))
+    assert comp.metric(OVERALL).verdict is Verdict.UNCHANGED
+    assert any("at least 6 must change" in w for w in comp.warnings)
+    assert not any("at least" in w for w in compare(_exp(good), _exp(broken_third)).warnings)

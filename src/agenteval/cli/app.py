@@ -20,6 +20,7 @@ from agenteval.cli.eval_render import (
     render_experiment_list,
 )
 from agenteval.cli.render import render_run, render_run_list
+from agenteval.cli.replay_render import render_diff, render_replay, render_steps
 from agenteval.config import get_settings
 from agenteval.store import db
 from agenteval.store.repositories import (
@@ -29,8 +30,10 @@ from agenteval.store.repositories import (
 )
 
 if TYPE_CHECKING:
+    from agenteval.evals.replay import ReplayPlan
     from agenteval.evals.results import ExperimentResult, TaskResult
     from agenteval.evals.runner import Eval
+    from agenteval.tracing.schema import RunTree, SpanRecord
 
 app = typer.Typer(
     name="agenteval",
@@ -59,6 +62,17 @@ MaxLatencyOpt = Annotated[
 MaxCostOpt = Annotated[
     float | None,
     typer.Option(help="Fail if mean cost rises by more than this fraction (0.2 = 20%)."),
+]
+ReplayModeOpt = Annotated[
+    str,
+    typer.Option(
+        "--mode",
+        help="frozen-tools (tools recorded, LLMs live), frozen-all (everything recorded), "
+        "or fork (recorded up to --fork-at, live after).",
+    ),
+]
+ForkAtOpt = Annotated[
+    int | None, typer.Option(help="With --mode fork: the first step that runs live.")
 ]
 MarkdownOpt = Annotated[
     Path | None, typer.Option("--markdown", help="Also write the comparison as Markdown here.")
@@ -163,6 +177,16 @@ def run_evals(
     max_latency_increase: MaxLatencyOpt = None,
     max_cost_increase: MaxCostOpt = None,
     markdown: MarkdownOpt = None,
+    replay: Annotated[
+        str | None,
+        typer.Option(
+            "--replay",
+            help="Re-run each task against its recorded run in this experiment: "
+            "'previous' (this eval's last run) or an experiment id/name.",
+        ),
+    ] = None,
+    replay_mode: ReplayModeOpt = "frozen-tools",
+    fork_at: ForkAtOpt = None,
 ) -> None:
     """Run evals and print a scored summary of each.
 
@@ -210,6 +234,10 @@ def run_evals(
             overrides["repeats"] = repeats
         if concurrency is not None:
             overrides["concurrency"] = concurrency
+        if replay is not None:
+            plan = _replay_plan(replay, ev.name, replay_mode, fork_at)
+            if plan is not None:
+                overrides["replay"] = plan
         try:
             result = _run_with_progress(ev, overrides, quiet=as_json)
         except (SuiteFormatError, SuiteVersionConflictError, ValueError) as exc:
@@ -252,6 +280,24 @@ def run_evals(
     if problems:
         err_console.print("[bold red]failed:[/]\n  " + "\n  ".join(problems))
         raise typer.Exit(1)
+
+
+def _replay_plan(ref: str, name: str, mode: str, fork_at: int | None) -> ReplayPlan | None:
+    from agenteval.evals.replay import replay_plan
+    from agenteval.store.evals import open_eval_repository
+
+    repo = open_eval_repository()
+    try:
+        exp_id = repo.resolve_experiment(name if ref == PREVIOUS else ref)
+    except (RunNotFoundError, AmbiguousRunIdError) as exc:
+        err_console.print(
+            f"[yellow]warning:[/] {name}: nothing to replay ({exc.args[0]}); running live"
+        )
+        return None
+    try:
+        return replay_plan(repo.get_experiment(exp_id), mode=mode, fork_at=fork_at, runs=repo.runs)
+    except ValueError as exc:
+        _fail(str(exc), code=2)
 
 
 def _load_baseline(ref: str, result: ExperimentResult, *, store: bool) -> ExperimentResult | None:
@@ -472,3 +518,82 @@ def gate_cmd(
     )
     if not verdict.passed:
         raise typer.Exit(1)
+
+
+@app.command()
+def replay(
+    run_ref: Annotated[str, typer.Argument(help="Run id, unique id prefix, or 'latest'.")],
+    agent: Annotated[
+        str | None,
+        typer.Option(
+            help="The agent to re-run: file.py:name or module:name. Found automatically "
+            "for runs made by `agenteval run`."
+        ),
+    ] = None,
+    mode: ReplayModeOpt = "frozen-tools",
+    fork_at: ForkAtOpt = None,
+    list_steps: Annotated[
+        bool, typer.Option("--list", help="List the recorded steps and exit.")
+    ] = False,
+    store: Annotated[bool, typer.Option("--store/--no-store")] = True,
+) -> None:
+    """Re-run a recorded run with tool (and optionally LLM) results served from the recording."""
+    from agenteval.evals.discovery import DiscoveryError, agent_for_experiment, load_callable
+    from agenteval.evals.replay import replay_run
+    from agenteval.store.evals import open_eval_repository
+    from agenteval.tracing.replay import ReplayMode
+
+    repo = open_eval_repository()
+    try:
+        tree = repo.runs.get_tree(repo.runs.resolve_id(run_ref))
+    except (RunNotFoundError, AmbiguousRunIdError) as exc:
+        _fail(exc.args[0])
+    if list_steps:
+        console.print(render_steps(_all_spans(tree)))
+        return
+    try:
+        replay_mode = ReplayMode(mode)
+    except ValueError:
+        _fail(f"unknown mode {mode!r}; use frozen-tools, frozen-all or fork", code=2)
+    try:
+        if agent is not None:
+            func = load_callable(agent)
+        elif tree.run.experiment_id is not None:
+            exp = repo.get_experiment(tree.run.experiment_id).experiment
+            source = exp.config.get("source")
+            if not source:
+                _fail("this run's experiment did not record its eval file; pass --agent", code=2)
+            func = agent_for_experiment(str(source), exp.name)
+        else:
+            _fail("this run was not made by `agenteval run`; pass --agent file.py:function", code=2)
+        result = replay_run(tree, func, mode=replay_mode, fork_at=fork_at, store=store, repo=repo)
+    except (DiscoveryError, ValueError) as exc:
+        _fail(str(exc), code=2)
+    console.print(render_replay(result))
+
+
+@app.command()
+def diff(
+    run_a: Annotated[str, typer.Argument(help="First run (e.g. the original).")],
+    run_b: Annotated[str, typer.Argument(help="Second run (e.g. its replay).")] = "latest",
+) -> None:
+    """Line up the tool/LLM calls of two runs and show where they diverge."""
+    from agenteval.tracing.replay import diverge
+
+    repo = open_repository()
+    try:
+        a = repo.get_spans(repo.resolve_id(run_a))
+        b = repo.get_spans(repo.resolve_id(run_b))
+    except (RunNotFoundError, AmbiguousRunIdError) as exc:
+        _fail(exc.args[0])
+    console.print(render_diff(a, b, diverge(a, b)))
+
+
+def _all_spans(tree: RunTree) -> list[SpanRecord]:
+    out: list[SpanRecord] = []
+    stack = list(tree.roots)
+    while stack:
+        node = stack.pop()
+        out.append(node.span)
+        stack.extend(node.children)
+    return out
