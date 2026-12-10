@@ -69,15 +69,22 @@ class RunRepository:
 
     def root_outputs(self, run_ids: Sequence[UUID]) -> dict[UUID, Any]:
         """The output of each run's first span (the agent's return value under ``evaluate``)."""
+        return {k: v for k, (_, v) in self.root_payloads(run_ids).items()}
+
+    def root_payloads(self, run_ids: Sequence[UUID]) -> dict[UUID, tuple[Any, Any]]:
+        """(input, output) of each run's first span: the task input and the agent's answer."""
         if not run_ids:
             return {}
-        out: dict[UUID, Any] = {}
+        out: dict[UUID, tuple[Any, Any]] = {}
         with self._sessions() as session:
             for start in range(0, len(run_ids), 500):
                 chunk = list(run_ids[start : start + 500])
                 rows = session.scalars(select(Span).where(Span.run_id.in_(chunk), Span.seq == 0))
                 for row in rows:
-                    out[row.run_id] = self._load_payload(row.output_json, row.output_ref, True)
+                    out[row.run_id] = (
+                        self._load_payload(row.input_json, row.input_ref, True),
+                        self._load_payload(row.output_json, row.output_ref, True),
+                    )
         return out
 
     def get_run(self, run_id: UUID) -> RunRecord:

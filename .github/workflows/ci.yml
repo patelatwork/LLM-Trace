@@ -23,3 +23,25 @@ jobs:
       - run: uv run ruff check
       - run: uv run mypy
       - run: uv run pytest --cov=agenteval --cov-report=term-missing
+
+  web:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci
+      - run: npm run build
+      # The built UI is committed so `pip install agenteval[ui]` needs no Node. Flag it when
+      # it looks stale: run `npm run build` in web/ and commit src/agenteval/web/static.
+      - run: |
+          if [ -n "$(git status --porcelain -- ../src/agenteval/web/static)" ]; then
+            echo "::warning::src/agenteval/web/static differs from a fresh build; run npm run build in web/ and commit it"
+            git status --short -- ../src/agenteval/web/static
+          fi

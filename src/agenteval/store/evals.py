@@ -173,6 +173,18 @@ class EvalRepository:
             task = session.get(Task, task_id)
             return task.expected_json if task is not None else None
 
+    def scores_for_run(self, run_id: UUID) -> list[ScoreRecord]:
+        with self._sessions() as session:
+            rows = session.scalars(select(Score).where(Score.run_id == run_id))
+            return sorted((_score_record(r) for r in rows), key=lambda s: s.evaluator)
+
+    def tasks_expected(self, task_ids: Sequence[UUID]) -> dict[UUID, Any]:
+        if not task_ids:
+            return {}
+        with self._sessions() as session:
+            rows = session.scalars(select(Task).where(Task.id.in_(list(set(task_ids)))))
+            return {t.id: t.expected_json for t in rows}
+
     def experiment_of_run(self, run_id: UUID) -> UUID | None:
         with self._sessions() as session:
             run = session.get(Run, run_id)

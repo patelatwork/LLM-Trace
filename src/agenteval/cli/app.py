@@ -1086,3 +1086,39 @@ def _stored_experiment(ref: str, name: str) -> ExperimentResult:
     if result.experiment.name != name:
         _fail(f"baseline {ref!r} is an experiment of {result.experiment.name!r}, not {name!r}")
     return result
+
+
+# -- web UI ------------------------------------------------------------------------------------
+
+
+@app.command()
+def ui(
+    host: Annotated[str, typer.Option(help="Interface to bind.")] = "127.0.0.1",
+    port: Annotated[int, typer.Option(help="Port to serve on.")] = 8765,
+    open_browser: Annotated[
+        bool, typer.Option("--open/--no-open", help="Open the UI in your browser.")
+    ] = True,
+) -> None:
+    """Browse experiments, traces and comparisons, and label runs, in your browser."""
+    try:
+        import uvicorn
+
+        from agenteval.web.server import LOCAL_HOSTS, create_app
+    except ImportError:
+        _fail("the web UI needs its extra: pip install 'agenteval[ui]'", code=2)
+    local = host in {"127.0.0.1", "localhost", "::1"}
+    if not local:
+        err_console.print(
+            f"[yellow]warning:[/] serving on {host} with no authentication: anyone who can "
+            "reach this port can read your traces and add labels"
+        )
+    application = create_app(allowed_hosts=LOCAL_HOSTS if local else ["*"])
+    shown = "localhost" if local else host
+    url = f"http://{shown}:{port}"
+    console.print(f"agenteval UI at [bold]{url}[/]  (Ctrl+C to stop)")
+    if open_browser:
+        import threading
+        import webbrowser
+
+        threading.Timer(1.0, webbrowser.open, args=(url,)).start()
+    uvicorn.run(application, host=host, port=port, log_level="warning")

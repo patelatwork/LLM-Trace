@@ -214,6 +214,33 @@ def wrong_currency(output):
     return output.replace("$", "EUR ")
 ```
 
+## Web UI
+
+```bash
+pip install 'agenteval[ui]'
+agenteval ui            # opens http://localhost:8765
+```
+
+A browser view of the same database the CLI uses:
+
+- **Experiments:** pass rates with confidence intervals, per-evaluator results, and
+  every task's output and failure reason. Filter to failures. Tick two experiments to
+  compare them.
+- **Compare:** the paired comparison and gate verdict that `agenteval compare` prints.
+  Each metric's change is plotted with its confidence interval, next to the regressed
+  and fixed tasks, with links to the runs before and after.
+- **Traces:** a timeline of every span (LLM calls, tools, steps), coloured by kind.
+  Click a span for its input, output, tokens, cost and attributes.
+- **Label and calibrate:** label runs for an LLM judge in the browser, without seeing
+  the judge's verdict. Keys `P`/`F` (or `1`-`5` on a scale) and arrows to move. Then
+  see the judge's kappa, confusion matrix and disagreements. Send each labeler a link
+  ending in `?as=their-name`.
+
+The server binds to localhost and only answers requests addressed to localhost. That
+stops other websites open in your browser from reading your traces. `--host 0.0.0.0`
+shares it on your network with **no authentication**, so do that only on a trusted
+network.
+
 ## Catching regressions
 
 A pass rate on its own can't tell you whether a change made the agent worse: LLM agents are
@@ -354,6 +381,7 @@ with agenteval.run():
 | `agenteval labels add [EXP]` | Label runs by hand, blind to the judge (`--rubric`, `--labeler`, `--limit`, `--relabel`); `labels export -o FILE.csv` / `labels import FILE.csv` for spreadsheets |
 | `agenteval calibrate [EXP]` | Agreement between an LLM judge and human labels: Cohen's kappa with CI, confusion matrix, disagreements; `--min-kappa`, `--json` |
 | `agenteval mutate TARGET` | Mutation-test the suite: detection rate, false-positive rate, gaps (`-m PATTERN`, `--null-runs`, `-b EXP`, `--live`, `--min-detection`, `--list`, `--json`, `--markdown`) |
+| `agenteval ui` | Web UI for experiments, comparisons, traces, labeling and calibration (`--port`, `--host`, `--no-open`; needs `agenteval[ui]`) |
 | `agenteval experiments` | Recent experiments with their pass rates |
 | `agenteval report [EXP] [--json]` | Summary and failures of an experiment (id, id prefix, name or `latest`); `--json` output works as a baseline file |
 | `agenteval runs` | Recent individual runs |
@@ -377,6 +405,16 @@ uv run ruff check && uv run ruff format --check
 uv run mypy
 ```
 
+The web UI lives in `web/` (React, TypeScript, Vite). Its build is committed to
+`src/agenteval/web/static`, so installing the package needs no Node:
+
+```bash
+cd web && npm ci
+agenteval ui --no-open &   # the API on :8765
+npm run dev                 # hot-reloading UI on :5173, proxying /api to :8765
+npm run build               # rebuild src/agenteval/web/static; commit the result
+```
+
 ## Roadmap
 
 1. Tracing, schema and migrations, `agenteval show` (done)
@@ -386,5 +424,5 @@ uv run mypy
 4. Paired statistics, `compare`, `gate`, PR-comment GitHub Action (done)
 5. LLM judge, human labels, `calibrate` (Cohen's kappa) (done)
 6. Mutation harness: detection rate and false-positive rate (done)
-7. Web UI (FastAPI + React)
+7. Web UI (FastAPI + React) (done)
 8. Docker compose and docs
