@@ -1,0 +1,58 @@
+# A shared agenteval server for a team: Postgres plus the web UI.
+#
+#   docker compose up -d          # UI at http://localhost:8765
+#
+# Point CI jobs and laptops at the same database and their results show up in the UI:
+#   export AGENTEVAL_DB_URL=postgresql+psycopg://agenteval:<password>@<host>:5432/agenteval
+#   pip install 'agenteval[postgres]' && agenteval run evals/
+#
+# Set AGENTEVAL_DB_PASSWORD (e.g. in a .env file next to this one) before exposing anything.
+# Both ports are bound to localhost; the UI has no login, so put it behind your VPN or an
+# authenticating proxy before publishing it more widely.
+
+x-agenteval: &agenteval
+  build: .
+  image: agenteval:latest
+  environment:
+    AGENTEVAL_DB_URL: postgresql+psycopg://agenteval:${AGENTEVAL_DB_PASSWORD:-agenteval}@db:5432/agenteval
+
+services:
+  db:
+    image: postgres:17
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: agenteval
+      POSTGRES_PASSWORD: ${AGENTEVAL_DB_PASSWORD:-agenteval}
+      POSTGRES_DB: agenteval
+    ports:
+      - "127.0.0.1:${AGENTEVAL_DB_PORT:-5432}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U agenteval -d agenteval"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  # Brings the schema up to date, then exits; the UI starts after it succeeds.
+  migrate:
+    <<: *agenteval
+    command: ["db", "upgrade"]
+    healthcheck:
+      disable: true
+    depends_on:
+      db:
+        condition: service_healthy
+
+  ui:
+    <<: *agenteval
+    restart: unless-stopped
+    command: ["ui", "--host", "0.0.0.0", "--no-open"]
+    ports:
+      - "127.0.0.1:${AGENTEVAL_UI_PORT:-8765}:8765"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+volumes:
+  pgdata:

@@ -159,4 +159,6 @@ def test_db_commands(env_settings):
     assert runner.invoke(app, ["db", "upgrade"]).exit_code == 0
     result = runner.invoke(app, ["db", "current"])
     assert result.exit_code == 0
-    assert "current: 0001" in result.output
+    from agenteval.store.db import head_revision
+
+    assert f"current: {head_revision()}" in result.output

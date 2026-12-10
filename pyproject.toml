@@ -17,6 +17,7 @@ dependencies = [
 langgraph = ["langchain-core>=0.3"]
 anthropic = ["anthropic>=0.75"]
 ui = ["fastapi>=0.115", "uvicorn>=0.30"]
+postgres = ["psycopg[binary]>=3.2"]
 
 [project.scripts]
 agenteval = "agenteval.cli.app:app"

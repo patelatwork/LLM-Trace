@@ -45,3 +45,44 @@ jobs:
             echo "::warning::src/agenteval/web/static differs from a fresh build; run npm run build in web/ and commit it"
             git status --short -- ../src/agenteval/web/static
           fi
+
+  postgres:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: agenteval
+          POSTGRES_PASSWORD: agenteval
+          POSTGRES_DB: agenteval_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U agenteval" --health-interval 5s
+          --health-timeout 3s --health-retries 20
+    env:
+      AGENTEVAL_TEST_DB_URL: postgresql+psycopg://agenteval:agenteval@localhost:5432/agenteval_test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+          enable-cache: true
+      - run: uv sync --locked --extra postgres
+      - run: uv run pytest
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t agenteval:ci .
+      - run: docker run --rm agenteval:ci --help
+      - name: compose stack serves the UI on Postgres
+        run: |
+          docker compose up -d --wait ui
+          curl -fsS http://127.0.0.1:8765/api/health
+          curl -fsS http://127.0.0.1:8765/ | grep -q 'id="root"'
+          docker compose run --rm ui db current
+      - if: failure()
+        run: docker compose logs
+      - if: always()
+        run: docker compose down -v

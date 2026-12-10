@@ -73,7 +73,20 @@ def ensure_schema(engine: Engine) -> None:
         upgrade(engine)
         return
     head = head_revision()
+    if current != head and engine.dialect.name == "sqlite" and _is_older(current):
+        # A local database from an earlier agenteval: migrations only add, so upgrade it.
+        # Shared server databases are upgraded explicitly (`agenteval db upgrade`).
+        upgrade(engine)
+        return
     if current != head:
         raise SchemaOutOfDateError(
             f"database schema is at {current}, expected {head}; run `agenteval db upgrade`"
         )
+
+
+def _is_older(revision: str | None) -> bool:
+    """Is ``revision`` one of ours, behind head (as opposed to unknown, i.e. newer)?"""
+    if revision is None:
+        return False
+    script = ScriptDirectory.from_config(alembic_config())
+    return any(r.revision == revision for r in script.walk_revisions())

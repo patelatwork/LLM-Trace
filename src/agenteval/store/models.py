@@ -19,6 +19,7 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     Integer,
+    LargeBinary,
     MetaData,
     String,
     Text,
@@ -172,3 +173,15 @@ class HumanLabel(Base):
     created_at: Mapped[datetime] = mapped_column(Timestamp)
 
     __table_args__ = (UniqueConstraint("run_id", "rubric", "labeler"),)
+
+
+class Blob(Base):
+    """Large span payloads, when they live in the database (any server database: every
+    client reads the same blobs). SQLite setups keep them as files instead."""
+
+    __tablename__ = "blobs"
+
+    ref: Mapped[str] = mapped_column(String(71), primary_key=True)  # "sha256:<hex>"
+    data: Mapped[bytes] = mapped_column(LargeBinary)
+    size: Mapped[int] = mapped_column(Integer)
+    created_at: Mapped[datetime] = mapped_column(Timestamp)

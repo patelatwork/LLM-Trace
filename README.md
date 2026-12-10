@@ -1,9 +1,10 @@
 # agenteval
 
 Evaluation and observability for LLM agents: span-tree tracing, deterministic replay,
-statistical regression gating, and mutation testing of the eval suite itself.
+statistical regression gating, calibrated LLM judges, mutation testing of the eval suite
+itself, and a web UI to browse it all, locally or as a shared team server.
 
-> Status: tracing, the eval runner, regression gating for CI, and replay are done. See the roadmap below.
+> Status: all roadmap phases are done except the Spider text-to-SQL worked example.
 
 ## Quickstart: your first eval in two minutes
 
@@ -12,6 +13,7 @@ uv sync
 uv run agenteval init          # writes evals/eval_example.py and a small dataset
 uv run agenteval run evals     # runs the agent on every task and scores it
 uv run agenteval show latest   # opens the full trace of the last run
+uv run --extra ui agenteval ui # the same results in your browser
 ```
 
 `run` prints a pass rate with a 95% confidence interval, a per-evaluator breakdown, and
@@ -291,6 +293,37 @@ baseline yet is reported, not failed.
 stores the baseline from `main` as an artifact, gates every PR against it, and keeps one
 up-to-date PR comment with the comparison.
 
+## A shared server for your team
+
+By default everything lives in `.agenteval/` on your machine. To see CI runs and
+everyone's experiments in one place, run Postgres and the UI with Docker Compose:
+
+```bash
+git clone <this repo> && cd agenteval
+echo "AGENTEVAL_DB_PASSWORD=$(openssl rand -hex 16)" > .env
+docker compose up -d        # Postgres + migrations + UI at http://localhost:8765
+```
+
+Then point laptops and CI jobs at that database:
+
+```bash
+pip install 'agenteval[postgres]'
+export AGENTEVAL_DB_URL=postgresql+psycopg://agenteval:<password>@<host>:5432/agenteval
+agenteval run evals         # results show up in the shared UI
+```
+
+- With a server database, large span payloads are stored in the database too, so every
+  client can open every trace (`AGENTEVAL_BLOB_STORE=auto`; see Configuration).
+- A shared database is never migrated implicitly: after upgrading agenteval, run
+  `agenteval db upgrade` once (Compose does this on start). Local SQLite databases from
+  older versions are upgraded automatically.
+- Both ports are bound to `127.0.0.1` on the host. The UI has no login: to share it
+  beyond the machine, put it behind your VPN or an authenticating reverse proxy, and
+  open the Postgres port only to your CI runners and team.
+- The image alone also works with SQLite in a volume:
+  `docker run -p 127.0.0.1:8765:8765 -v agenteval-data:/data agenteval`, or run any CLI
+  command with `docker compose run --rm ui <command>`.
+
 ## Replay
 
 Every traced run can be re-executed with the results of its tool and LLM calls served
@@ -390,11 +423,18 @@ with agenteval.run():
 
 ## Configuration
 
-| Variable | Default |
-|---|---|
-| `AGENTEVAL_DB_URL` | `sqlite:///.agenteval/agenteval.db` (any SQLAlchemy URL; Postgres supported) |
-| `AGENTEVAL_BLOB_DIR` | `.agenteval/blobs` |
-| `AGENTEVAL_INLINE_PAYLOAD_LIMIT` | `16384` bytes; larger span payloads go to the blob store |
+All settings are environment variables:
+
+| Variable | Default | |
+|---|---|---|
+| `AGENTEVAL_DB_URL` | `sqlite:///.agenteval/agenteval.db` | Any SQLAlchemy URL. Postgres: `postgresql+psycopg://user:pw@host/db` with `agenteval[postgres]` |
+| `AGENTEVAL_BLOB_STORE` | `auto` | Where large span payloads go: `files` (`AGENTEVAL_BLOB_DIR`), `db` (a table in the database), or `auto`: files for SQLite, the database otherwise |
+| `AGENTEVAL_BLOB_DIR` | `.agenteval/blobs` | Directory for `files` blob storage |
+| `AGENTEVAL_INLINE_PAYLOAD_LIMIT` | `16384` | Span payloads larger than this many bytes go to blob storage |
+| `ANTHROPIC_API_KEY` | | For `llm_judge` with the default Claude backend (`agenteval[anthropic]`) |
+
+Optional extras: `ui` (web UI), `postgres` (Postgres driver), `anthropic` (Claude judge),
+`langgraph` (LangGraph tracing).
 
 ## Development
 
@@ -403,6 +443,14 @@ uv sync
 uv run pytest
 uv run ruff check && uv run ruff format --check
 uv run mypy
+```
+
+To run the tests against Postgres (as CI does), point them at an empty scratch
+database. Its `public` schema is dropped before each test:
+
+```bash
+uv sync --extra postgres
+AGENTEVAL_TEST_DB_URL=postgresql+psycopg://agenteval:agenteval@localhost:5432/agenteval_test uv run pytest
 ```
 
 The web UI lives in `web/` (React, TypeScript, Vite). Its build is committed to
@@ -425,4 +473,4 @@ npm run build               # rebuild src/agenteval/web/static; commit the resul
 5. LLM judge, human labels, `calibrate` (Cohen's kappa) (done)
 6. Mutation harness: detection rate and false-positive rate (done)
 7. Web UI (FastAPI + React) (done)
-8. Docker compose and docs
+8. Docker Compose, Postgres-backed team server, and docs (done)

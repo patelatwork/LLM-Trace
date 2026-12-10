@@ -12,7 +12,7 @@ from uuid import UUID
 from sqlalchemy import select
 
 from agenteval.config import Settings, get_settings
-from agenteval.store.blobs import FileBlobStore
+from agenteval.store.blobs import DbBlobStore, FileBlobStore
 from agenteval.store.db import ensure_schema, make_engine, session_factory
 from agenteval.store.models import Run, Span
 from agenteval.tracing.schema import (
@@ -250,16 +250,37 @@ def _run_record(row: Run) -> RunRecord:
 def open_repository(settings: Settings | None = None) -> RunRepository:
     """Repository for the configured database, creating the schema if the DB is empty."""
     settings = settings or get_settings()
-    return _open(settings.db_url, str(settings.blob_dir), settings.inline_payload_limit)
+    return _open(
+        settings.db_url, str(settings.blob_dir), settings.blob_store, settings.inline_payload_limit
+    )
 
 
 @lru_cache(maxsize=8)
-def _open(db_url: str, blob_dir: str, inline_limit: int) -> RunRepository:
+def _open(db_url: str, blob_dir: str, blob_store: str, inline_limit: int) -> RunRepository:
     engine = make_engine(db_url)
     ensure_schema(engine)
-    return RunRepository(
-        session_factory(engine), FileBlobStore(Path(blob_dir)), inline_limit=inline_limit
+    sessions = session_factory(engine)
+    if blob_store == "auto":
+        blob_store = "files" if engine.dialect.name == "sqlite" else "db"
+    blobs: BlobStore = (
+        DbBlobStore(sessions) if blob_store == "db" else FileBlobStore(Path(blob_dir))
     )
+    repo = RunRepository(sessions, blobs, inline_limit=inline_limit)
+    _REPOS.append(repo)
+    return repo
+
+
+def close_all() -> None:
+    """Dispose every cached engine (closing pooled connections) and forget them."""
+    for repo in _REPOS:
+        bind = repo.sessions.kw.get("bind")
+        if bind is not None:
+            bind.dispose()
+    _open.cache_clear()
+    _REPOS.clear()
+
+
+_REPOS: list[RunRepository] = []  # what _open has cached, so close_all can dispose it
 
 
 def _utc(value: datetime) -> datetime:
