@@ -78,7 +78,10 @@ def _fixed_tree() -> RunTree:
 
 
 def _plain(renderable) -> str:
-    console = Console(file=io.StringIO(), width=110, color_system=None, record=True)
+    # legacy_windows=False: same box characters on every OS (Windows would swap in square corners).
+    console = Console(
+        file=io.StringIO(), width=110, color_system=None, record=True, legacy_windows=False
+    )
     console.print(renderable)
     return console.export_text()
 

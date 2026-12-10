@@ -1,7 +1,7 @@
 # serializer version: 1
 # name: test_render_snapshot
   '''
-  ┌─ Run 01940000-0000-7000-8000-0000000000aa ───────┐
+  ╭─ Run 01940000-0000-7000-8000-0000000000aa ───────╮
   │ status   error                                   │
   │ started  2026-01-01 12:00:00 UTC                 │
   │ latency  1.60s                                   │
@@ -10,7 +10,7 @@
   │ spans    4                                       │
   │ seed     3                                       │
   │ error    OperationalError: no such table: singer │
-  └──────────────────────────────────────────────────┘
+  ╰──────────────────────────────────────────────────╯
   spider-dev-0001
   └──  CHAIN  LangGraph  1.53s
       ├──  STEP  agent  1.21s
@@ -21,7 +21,7 @@
 # ---
 # name: test_render_with_io_snapshot
   '''
-  ┌─ Run 01940000-0000-7000-8000-0000000000aa ───────┐
+  ╭─ Run 01940000-0000-7000-8000-0000000000aa ───────╮
   │ status   error                                   │
   │ started  2026-01-01 12:00:00 UTC                 │
   │ latency  1.60s                                   │
@@ -30,7 +30,7 @@
   │ spans    4                                       │
   │ seed     3                                       │
   │ error    OperationalError: no such table: singer │
-  └──────────────────────────────────────────────────┘
+  ╰──────────────────────────────────────────────────╯
   spider-dev-0001
   └──  CHAIN  LangGraph  1.53s
       ├──  STEP  agent  1.21s
