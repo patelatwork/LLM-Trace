@@ -1,0 +1,44 @@
+# serializer version: 1
+# name: test_render_snapshot
+  '''
+  ┌─ Run 01940000-0000-7000-8000-0000000000aa ───────┐
+  │ status   error                                   │
+  │ started  2026-01-01 12:00:00 UTC                 │
+  │ latency  1.60s                                   │
+  │ tokens   1,204 in / 87 out                       │
+  │ cost     $0.0002                                 │
+  │ spans    4                                       │
+  │ seed     3                                       │
+  │ error    OperationalError: no such table: singer │
+  └──────────────────────────────────────────────────┘
+  spider-dev-0001
+  └──  CHAIN  LangGraph  1.53s
+      ├──  STEP  agent  1.21s
+      │   └──  LLM  ChatOpenAI  1.18s  gpt-4o-mini  1,204 in / 87 out  $0.0002
+      └──  TOOL  execute_sql  4.2ms  ERROR OperationalError: no such table: singer
+  
+  '''
+# ---
+# name: test_render_with_io_snapshot
+  '''
+  ┌─ Run 01940000-0000-7000-8000-0000000000aa ───────┐
+  │ status   error                                   │
+  │ started  2026-01-01 12:00:00 UTC                 │
+  │ latency  1.60s                                   │
+  │ tokens   1,204 in / 87 out                       │
+  │ cost     $0.0002                                 │
+  │ spans    4                                       │
+  │ seed     3                                       │
+  │ error    OperationalError: no such table: singer │
+  └──────────────────────────────────────────────────┘
+  spider-dev-0001
+  └──  CHAIN  LangGraph  1.53s
+      ├──  STEP  agent  1.21s
+      │   └──  LLM  ChatOpenAI  1.18s  gpt-4o-mini  1,204 in / 87 out  $0.0002
+      │       ├── in  {"messages": [{"role": "user", "conte...
+      │       └── out {"content": "SELECT count(*) FROM sin...
+      └──  TOOL  execute_sql  4.2ms  ERROR OperationalError: no such table: singer
+          └── in  {"sql": "SELECT count(*) FROM singer"}
+  
+  '''
+# ---

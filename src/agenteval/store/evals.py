@@ -1,0 +1,241 @@
+"""Persistence for suites, tasks, experiments and scores."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from datetime import UTC, datetime
+from typing import TYPE_CHECKING, Any
+from uuid import UUID
+
+from sqlalchemy import func, select
+
+from agenteval._ids import uuid7
+from agenteval.evals.results import (
+    ExperimentRecord,
+    ExperimentResult,
+    ScoreRecord,
+    TaskResult,
+)
+from agenteval.store.models import Experiment, Run, Score, Suite, Task
+from agenteval.store.repositories import (
+    LATEST,
+    RunNotFoundError,
+    RunRepository,
+    open_repository,
+    resolve_prefix,
+)
+from agenteval.tracing.schema import RunStatus
+
+if TYPE_CHECKING:
+    from agenteval.config import Settings
+    from agenteval.evals.suite import Suite as SuiteData
+    from agenteval.tracing.schema import RunRecord, SpanRecord
+
+ERRORED_KEY = "$errored"
+
+
+class SuiteVersionConflictError(ValueError):
+    pass
+
+
+class EvalRepository:
+    def __init__(self, runs: RunRepository) -> None:
+        self.runs = runs
+        self._sessions = runs.sessions
+
+    # -- writes ------------------------------------------------------------------------
+
+    def ensure_suite(self, suite: SuiteData) -> UUID:
+        """Store the suite and its tasks once; later calls with the same content are no-ops."""
+        suite_id = suite.suite_id
+        version = suite.resolved_version
+        with self._sessions.begin() as session:
+            if session.get(Suite, suite_id) is not None:
+                return suite_id
+            clash = session.scalar(
+                select(Suite).where(Suite.name == suite.name, Suite.version == version)
+            )
+            if clash is not None:
+                raise SuiteVersionConflictError(
+                    f"suite {suite.name!r} version {version!r} already exists with different "
+                    "tasks; change the version (or omit it to version by content hash)"
+                )
+            session.add(
+                Suite(
+                    id=suite_id,
+                    name=suite.name,
+                    version=version,
+                    suite_hash=suite.suite_hash,
+                    description=suite.description,
+                    created_at=datetime.now(UTC),
+                )
+            )
+            session.flush()
+            session.add_all(
+                Task(
+                    id=suite.task_uuid(task),
+                    suite_id=suite_id,
+                    external_id=task.id,
+                    input_json=task.input,
+                    expected_json=task.expected,
+                    metadata_json=task.metadata or None,
+                )
+                for task in suite.tasks
+            )
+        return suite_id
+
+    def create_experiment(self, record: ExperimentRecord, suite_id: UUID | None) -> None:
+        with self._sessions.begin() as session:
+            session.add(
+                Experiment(
+                    id=record.experiment_id,
+                    name=record.name,
+                    suite_id=suite_id,
+                    config_json=record.config,
+                    git_sha=record.git_sha,
+                    created_at=record.created_at,
+                )
+            )
+
+    def save_result(
+        self, run: RunRecord, spans: Sequence[SpanRecord], scores: Sequence[ScoreRecord]
+    ) -> None:
+        """Insert a run, its spans and its scores in one transaction."""
+        with self._sessions.begin() as session:
+            self.runs.add(session, run, spans)
+            session.add_all(_score_row(run.run_id, s) for s in scores)
+
+    # -- reads -------------------------------------------------------------------------
+
+    def resolve_experiment(self, ref: str) -> UUID:
+        with self._sessions() as session:
+            if ref == LATEST:
+                latest = session.scalar(
+                    select(Experiment.id).order_by(Experiment.created_at.desc()).limit(1)
+                )
+                if latest is None:
+                    raise RunNotFoundError("no experiments recorded yet")
+                return latest
+            by_name = session.scalar(
+                select(Experiment.id)
+                .where(Experiment.name == ref)
+                .order_by(Experiment.created_at.desc())
+                .limit(1)
+            )
+            if by_name is not None:
+                return by_name
+            return resolve_prefix(session, Experiment.id, ref, "experiment")
+
+    def list_experiments(self, *, limit: int = 20) -> list[ExperimentRecord]:
+        with self._sessions() as session:
+            rows = session.execute(
+                select(Experiment, Suite)
+                .outerjoin(Suite, Experiment.suite_id == Suite.id)
+                .order_by(Experiment.created_at.desc())
+                .limit(limit)
+            ).all()
+            return [_experiment_record(e, s) for e, s in rows]
+
+    def run_counts(self, experiment_ids: Sequence[UUID]) -> dict[UUID, int]:
+        if not experiment_ids:
+            return {}
+        with self._sessions() as session:
+            rows = session.execute(
+                select(Run.experiment_id, func.count())
+                .where(Run.experiment_id.in_(list(experiment_ids)))
+                .group_by(Run.experiment_id)
+            ).all()
+            return {UUID(str(eid)): int(n) for eid, n in rows}
+
+    def get_experiment(self, experiment_id: UUID) -> ExperimentResult:
+        with self._sessions() as session:
+            row = session.execute(
+                select(Experiment, Suite)
+                .outerjoin(Suite, Experiment.suite_id == Suite.id)
+                .where(Experiment.id == experiment_id)
+            ).first()
+            if row is None:
+                raise RunNotFoundError(f"no experiment {experiment_id}")
+            record = _experiment_record(row[0], row[1])
+            runs = list(
+                session.scalars(
+                    select(Run).where(Run.experiment_id == experiment_id).order_by(Run.started_at)
+                )
+            )
+            run_ids = [r.id for r in runs]
+            scores: dict[UUID, list[ScoreRecord]] = {}
+            for start in range(0, len(run_ids), 500):
+                chunk = run_ids[start : start + 500]
+                for score in session.scalars(select(Score).where(Score.run_id.in_(chunk))):
+                    scores.setdefault(score.run_id, []).append(_score_record(score))
+        outputs = self.runs.root_outputs(run_ids)
+        results = []
+        for run in runs:
+            meta = run.metadata_json or {}
+            results.append(
+                TaskResult(
+                    task_id=str(meta.get("task", run.task_id)),
+                    repeat=int(meta.get("repeat", 0)),
+                    run_id=run.id,
+                    status=RunStatus(run.status),
+                    output=outputs.get(run.id),
+                    error=run.error,
+                    latency_ms=run.latency_ms,
+                    cost_usd=run.cost_usd,
+                    input_tokens=run.input_tokens,
+                    output_tokens=run.output_tokens,
+                    scores=sorted(scores.get(run.id, []), key=lambda s: s.evaluator),
+                )
+            )
+        return ExperimentResult(experiment=record, results=results)
+
+
+def _score_row(run_id: UUID, score: ScoreRecord) -> Score:
+    details: dict[str, Any] = dict(score.details)
+    if score.errored:
+        details[ERRORED_KEY] = True
+    return Score(
+        id=uuid7(),
+        run_id=run_id,
+        evaluator=score.evaluator[:100],
+        evaluator_version=score.evaluator_version[:32],
+        score=score.score,
+        passed=score.passed,
+        reason=score.reason,
+        judge_model=score.judge_model,
+        details_json=details or None,
+        created_at=datetime.now(UTC),
+    )
+
+
+def _score_record(row: Score) -> ScoreRecord:
+    details = dict(row.details_json or {})
+    errored = bool(details.pop(ERRORED_KEY, False))
+    return ScoreRecord(
+        evaluator=row.evaluator,
+        evaluator_version=row.evaluator_version,
+        score=row.score,
+        passed=row.passed,
+        reason=row.reason,
+        judge_model=row.judge_model,
+        details=details,
+        errored=errored,
+    )
+
+
+def _experiment_record(row: Experiment, suite: Suite | None) -> ExperimentRecord:
+    created = row.created_at
+    return ExperimentRecord(
+        experiment_id=row.id,
+        name=row.name,
+        created_at=created.replace(tzinfo=UTC) if created.tzinfo is None else created,
+        suite_name=suite.name if suite else None,
+        suite_version=suite.version if suite else None,
+        suite_hash=suite.suite_hash if suite else None,
+        git_sha=row.git_sha,
+        config=row.config_json or {},
+    )
+
+
+def open_eval_repository(settings: Settings | None = None) -> EvalRepository:
+    return EvalRepository(open_repository(settings))
