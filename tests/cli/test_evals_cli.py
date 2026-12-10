@@ -59,7 +59,7 @@ def test_min_pass_rate_sets_exit_code(env_settings, eval_file):
     result = _invoke("run", str(eval_file), "--eval", "numbers", "--min-pass-rate", "0.9")
     assert result.exit_code == 1
     assert "below minimum pass rate" in result.output
-    assert "numbers 66.7% < 90.0%" in result.output
+    assert "numbers: below minimum pass rate (66.7% < 90.0%)" in result.output
 
 
 def test_eval_filter_and_limit(env_settings, eval_file):

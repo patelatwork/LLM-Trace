@@ -3,7 +3,7 @@
 Evaluation and observability for LLM agents: span-tree tracing, deterministic replay,
 statistical regression gating, and mutation testing of the eval suite itself.
 
-> Status: tracing, storage and the eval runner are done. See the roadmap below.
+> Status: tracing, the eval runner, and regression gating for CI are done. See the roadmap below.
 
 ## Quickstart: your first eval in two minutes
 
@@ -87,12 +87,52 @@ From Python, `support.run(limit=10)` or `agenteval.evaluate(...)` returns an
 `ExperimentResult` (`.summary`, `.results`, `.failures()`); pass `store=False` to skip the
 database.
 
-### In CI
+## Catching regressions
+
+A pass rate on its own can't tell you whether a change made the agent worse: LLM agents are
+noisy and suites are small. `agenteval` compares two experiments **task by task**:
+each task is paired with itself, so task difficulty cancels out and much smaller real
+changes become detectable. You get a confidence interval and a p-value for every metric,
+and the list of tasks that broke or got fixed.
 
 ```bash
-uv run agenteval run evals --min-pass-rate 0.85   # exit code 1 if any eval is below
-uv run agenteval run evals --json > results.json  # machine-readable results
+agenteval run evals --baseline previous     # compare with this eval's last run here
+agenteval compare <baseline> [<candidate>]  # ids, names, 'latest' or .json files
+agenteval gate <baseline> [<candidate>]     # same, but exit 1 on a significant regression
 ```
+
+```
+metric       baseline  candidate     change          95% CI  p (adj.)  verdict
+pass rate      100.0%      66.7%  -33.3 pts  [-50.0, -16.7]     0.014  REGRESSED
+exact_match    100.0%      66.7%  -33.3 pts  [-50.0, -16.7]     0.014  REGRESSED
+no_error       100.0%     100.0%   +0.0 pts    [+0.0, +0.0]     1.000  no sig. change
+latency          90us       95us       +6%     [-10%, +23%]     0.553  no sig. change
+```
+
+The gate fails when the overall pass rate or any evaluator's pass rate is significantly
+worse (p < `--alpha`, default 0.05) by more than `--max-drop` (absolute; default 0).
+Latency and cost are gated only when you set `--max-latency-increase` /
+`--max-cost-increase` (relative, e.g. `0.25`). How it works: per-task means over
+repeats, a paired bootstrap confidence interval, and an exact (Monte Carlo above 16
+changed tasks) sign-flip test, which equals McNemar's exact test for one repeat. The
+p-values are Holm-adjusted across evaluators so that many evaluators don't cause
+false alarms. Everything is seeded, so results are reproducible.
+
+### In CI
+
+CI machines don't keep a database between jobs, so baselines travel as JSON files:
+
+```bash
+agenteval run evals -o baseline.json                       # on main
+agenteval run evals --baseline baseline.json --markdown comment.md   # on a PR
+```
+
+`run` exits 1 if an eval is below its `min_pass_rate` or regressed against the baseline.
+Inside GitHub Actions the result is also written to the job summary. An eval that has no
+baseline yet is reported, not failed.
+[`examples/ci/agenteval.yml`](examples/ci/agenteval.yml) is a complete workflow: it
+stores the baseline from `main` as an artifact, gates every PR against it, and keeps one
+up-to-date PR comment with the comparison.
 
 ## Tracing
 
@@ -138,8 +178,11 @@ with agenteval.run():
 |---|---|
 | `agenteval init [DIR]` | Write a runnable example eval to start from |
 | `agenteval run TARGET` | Run the evals in a file, a directory (`eval_*.py`, `*_eval.py`) or `module[:name]`. Options: `-e NAME`, `--limit`, `--repeats`, `-j/--concurrency`, `--min-pass-rate`, `--no-store`, `--json` |
+| `agenteval run ... --baseline REF` | Also compare with a baseline (`previous`, a `.json` file, or an experiment) and gate; plus `-o results.json`, `--markdown FILE`, `--max-drop`, `--alpha`, `--max-cost-increase`, `--max-latency-increase` |
+| `agenteval compare BASE [CAND]` | Paired comparison of two experiments: metrics, CIs, p-values, regressed/fixed tasks |
+| `agenteval gate BASE [CAND]` | The same, exiting 1 on a significant regression (`--overall-only` to ignore per-evaluator drops) |
 | `agenteval experiments` | Recent experiments with their pass rates |
-| `agenteval report [EXP]` | Summary and failures of an experiment (id, id prefix, name or `latest`) |
+| `agenteval report [EXP] [--json]` | Summary and failures of an experiment (id, id prefix, name or `latest`); `--json` output works as a baseline file |
 | `agenteval runs` | Recent individual runs |
 | `agenteval show RUN [--io]` | One run's span tree, with inputs/outputs |
 | `agenteval db upgrade` | Apply schema migrations |
@@ -167,7 +210,7 @@ uv run mypy
 2. `agenteval run`, suites, deterministic and trajectory evaluators (done); Text-to-SQL
    agent on Spider as a worked example (pending)
 3. Replay engine (frozen-tools / frozen-all / fork-at-step) and divergence tracking
-4. Paired statistics, `compare`, `gate`, PR-comment GitHub Action
+4. Paired statistics, `compare`, `gate`, PR-comment GitHub Action (done)
 5. LLM judge, human labels, `calibrate` (Cohen's kappa)
 6. Mutation harness: detection rate and false-positive rate
 7. Web UI (FastAPI + React)

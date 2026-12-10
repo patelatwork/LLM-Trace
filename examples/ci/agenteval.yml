@@ -1,0 +1,92 @@
+# Eval regression gate for pull requests. Copy to .github/workflows/agenteval.yml.
+#
+# - On pushes to main: run the evals and keep the results as the baseline artifact.
+# - On pull requests: run the evals, compare task by task with main's latest baseline,
+#   post (or update) one PR comment with the result, and fail the check if quality
+#   regressed significantly. New evals without a baseline are reported, not failed.
+#
+# Add your model API keys under Settings -> Secrets and pass them in `env:` below.
+name: agenteval
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+  actions: read          # download the baseline artifact from main
+  pull-requests: write   # post the comment
+
+concurrency:
+  group: agenteval-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  evals:
+    runs-on: ubuntu-latest
+    env:
+      AGENTEVAL_DB_URL: sqlite:///.agenteval/ci.db
+      # OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+      # ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+      - run: uv sync --locked
+
+      # ---- main: record the baseline -------------------------------------------------
+      - name: Run evals (baseline)
+        if: github.event_name == 'push'
+        run: uv run agenteval run evals -o agenteval-baseline.json
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push'
+        with:
+          name: agenteval-baseline
+          path: agenteval-baseline.json
+          retention-days: 90
+
+      # ---- pull request: compare, comment, gate --------------------------------------
+      - name: Download main's baseline
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          run_id=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow agenteval.yml \
+            --branch main --event push --status success --limit 1 \
+            --json databaseId --jq '.[0].databaseId')
+          if [ -n "$run_id" ]; then
+            gh run download "$run_id" --repo "$GITHUB_REPOSITORY" -n agenteval-baseline
+          else
+            echo "No baseline on main yet; this PR will only be scored." >&2
+            echo '[]' > agenteval-baseline.json
+          fi
+
+      - name: Run evals and gate against the baseline
+        id: gate
+        if: github.event_name == 'pull_request'
+        # Thresholds: tune --max-drop (absolute) and the cost/latency limits (relative).
+        run: |
+          set +e
+          uv run agenteval run evals \
+            --baseline agenteval-baseline.json \
+            --max-drop 0.02 --max-cost-increase 0.25 \
+            --markdown agenteval-comment.md
+          code=$?
+          echo "exit_code=$code" >> "$GITHUB_OUTPUT"
+          if [ ! -s agenteval-comment.md ]; then
+            echo "### ⚠️ agenteval could not run (exit $code); see the job log." > agenteval-comment.md
+          fi
+
+      - name: Comment on the pull request
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh pr comment "${{ github.event.pull_request.number }}" --repo "$GITHUB_REPOSITORY" \
+            --body-file agenteval-comment.md --edit-last --create-if-none
+
+      - name: Fail on regression
+        if: github.event_name == 'pull_request' && steps.gate.outputs.exit_code != '0'
+        run: exit 1

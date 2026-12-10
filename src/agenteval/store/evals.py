@@ -126,6 +126,26 @@ class EvalRepository:
                 return by_name
             return resolve_prefix(session, Experiment.id, ref, "experiment")
 
+    def previous_experiment(self, name: str, *, before: ExperimentRecord) -> UUID | None:
+        """The latest experiment called ``name`` created before ``before`` (excluding it),
+        preferring one on the same suite."""
+        with self._sessions() as session:
+            rows = session.execute(
+                select(Experiment.id, Suite.suite_hash)
+                .outerjoin(Suite, Experiment.suite_id == Suite.id)
+                .where(
+                    Experiment.name == name,
+                    Experiment.id != before.experiment_id,
+                    Experiment.created_at <= before.created_at,
+                )
+                .order_by(Experiment.created_at.desc())
+                .limit(50)
+            ).all()
+        if not rows:
+            return None
+        same_suite = [eid for eid, suite_hash in rows if suite_hash == before.suite_hash]
+        return UUID(str(same_suite[0] if same_suite else rows[0][0]))
+
     def list_experiments(self, *, limit: int = 20) -> list[ExperimentRecord]:
         with self._sessions() as session:
             rows = session.execute(

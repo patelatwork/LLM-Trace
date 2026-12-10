@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import os
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, NoReturn
 
@@ -10,7 +12,13 @@ from rich.console import Console
 from rich.progress import BarColumn, MofNCompleteColumn, Progress, TextColumn, TimeElapsedColumn
 
 from agenteval.cli import scaffold
-from agenteval.cli.eval_render import format_rate, render_experiment, render_experiment_list
+from agenteval.cli.compare_render import comparison_markdown, render_comparison
+from agenteval.cli.eval_render import (
+    experiment_markdown,
+    format_rate,
+    render_experiment,
+    render_experiment_list,
+)
 from agenteval.cli.render import render_run, render_run_list
 from agenteval.config import get_settings
 from agenteval.store import db
@@ -35,6 +43,26 @@ app.add_typer(db_app, name="db")
 
 console = Console()
 err_console = Console(stderr=True)
+
+PREVIOUS = "previous"
+AlphaOpt = Annotated[
+    float, typer.Option(help="Significance level for regressions (Holm-adjusted).")
+]
+MaxDropOpt = Annotated[
+    float,
+    typer.Option(help="Allowed drop in pass rate before failing, absolute (0.02 = 2 points)."),
+]
+MaxLatencyOpt = Annotated[
+    float | None,
+    typer.Option(help="Fail if mean latency rises by more than this fraction (0.2 = 20%)."),
+]
+MaxCostOpt = Annotated[
+    float | None,
+    typer.Option(help="Fail if mean cost rises by more than this fraction (0.2 = 20%)."),
+]
+MarkdownOpt = Annotated[
+    Path | None, typer.Option("--markdown", help="Also write the comparison as Markdown here.")
+]
 
 
 @app.command()
@@ -117,8 +145,30 @@ def run_evals(
     ] = True,
     max_failures: Annotated[int, typer.Option(help="Failures to list per eval.")] = 10,
     as_json: Annotated[bool, typer.Option("--json", help="Print results as JSON.")] = False,
+    output: Annotated[
+        Path | None,
+        typer.Option("--output", "-o", help="Write results as JSON (usable as a --baseline)."),
+    ] = None,
+    baseline: Annotated[
+        str | None,
+        typer.Option(
+            "--baseline",
+            "-b",
+            help="Compare with, and gate on, a baseline: 'previous' (this eval's last run "
+            "here), a results .json file, or an experiment id/name.",
+        ),
+    ] = None,
+    alpha: AlphaOpt = 0.05,
+    max_drop: MaxDropOpt = 0.0,
+    max_latency_increase: MaxLatencyOpt = None,
+    max_cost_increase: MaxCostOpt = None,
+    markdown: MarkdownOpt = None,
 ) -> None:
-    """Run evals and print a scored summary of each."""
+    """Run evals and print a scored summary of each.
+
+    With --baseline, each eval is also compared with its baseline task by task, and the
+    command exits 1 if quality regressed significantly.
+    """
     from agenteval.evals.discovery import DiscoveryError, discover
     from agenteval.evals.suite import SuiteFormatError
     from agenteval.store.evals import SuiteVersionConflictError
@@ -137,8 +187,23 @@ def run_evals(
             _fail(f"no eval named {', '.join(sorted(unknown))} (found: {names})", code=2)
         evals = [e for e in evals if e.name in wanted]
 
-    below: list[str] = []
+    from agenteval.evals.compare import (
+        ComparisonError,
+        GatePolicy,
+        compare,
+        gate,
+        to_json_payload,
+    )
+
+    policy = GatePolicy(
+        alpha=alpha,
+        max_drop=max_drop,
+        max_latency_increase=max_latency_increase,
+        max_cost_increase=max_cost_increase,
+    )
+    problems: list[str] = []
     payload = []
+    markdown_parts: list[str] = []
     for ev in evals:
         overrides: dict[str, object] = {"limit": limit, "store": store}
         if repeats is not None:
@@ -152,25 +217,81 @@ def run_evals(
         threshold = min_pass_rate if min_pass_rate is not None else ev.min_pass_rate
         rate = result.pass_rate
         if threshold is not None and (rate is None or rate < threshold):
-            below.append(f"{ev.name} {format_rate(rate)} < {format_rate(threshold)}")
-        if as_json:
-            payload.append(
-                {
-                    "experiment": result.experiment.model_dump(mode="json"),
-                    "summary": result.summary.model_dump(mode="json"),
-                    "results": [r.model_dump(mode="json") for r in result.results],
-                }
+            problems.append(
+                f"{ev.name}: below minimum pass rate "
+                f"({format_rate(rate)} < {format_rate(threshold)})"
             )
-        else:
+        payload.append(to_json_payload(result))
+        if not as_json:
             console.print(render_experiment(result, max_failures=max_failures))
             console.print()
-    if as_json:
-        import json
 
+        if baseline is None:
+            markdown_parts.append(experiment_markdown(result))
+            continue
+        base = _load_baseline(baseline, result, store=store)
+        if base is None:
+            markdown_parts.append(experiment_markdown(result))
+            continue
+        try:
+            verdict = gate(compare(base, result, alpha=alpha), policy)
+        except ComparisonError as exc:
+            err_console.print(f"[yellow]warning:[/] {ev.name}: cannot compare: {exc}")
+            continue
+        if not as_json:
+            console.print(render_comparison(verdict.comparison, verdict, max_tasks=max_failures))
+            console.print()
+        markdown_parts.append(comparison_markdown(verdict.comparison, verdict))
+        problems += [f"{ev.name}: {f}" for f in verdict.failures]
+
+    if as_json:
         console.print_json(json.dumps(payload))
-    if below:
-        err_console.print("[bold red]below minimum pass rate:[/] " + "; ".join(below))
+    if output is not None:
+        _write_text(output, json.dumps(payload, indent=2))
+    _publish_markdown("\n".join(markdown_parts), markdown)
+    if problems:
+        err_console.print("[bold red]failed:[/]\n  " + "\n  ".join(problems))
         raise typer.Exit(1)
+
+
+def _load_baseline(ref: str, result: ExperimentResult, *, store: bool) -> ExperimentResult | None:
+    """Resolve ``--baseline`` for one eval; None (with a warning) if there is none yet."""
+    from agenteval.evals.compare import ComparisonError, load_experiment
+    from agenteval.store.evals import open_eval_repository
+
+    name = result.experiment.name
+    try:
+        if ref == PREVIOUS:
+            repo = open_eval_repository()
+            previous = repo.previous_experiment(name, before=result.experiment)
+            if previous is None:
+                err_console.print(
+                    f"[yellow]note:[/] no previous run of {name!r} to compare with; "
+                    "this run becomes the baseline" + ("" if store else " (but --no-store)")
+                )
+                return None
+            return repo.get_experiment(previous)
+        return load_experiment(ref, name=name)
+    except (ComparisonError, RunNotFoundError, AmbiguousRunIdError) as exc:
+        err_console.print(f"[yellow]warning:[/] {name}: no baseline: {exc.args[0]}")
+        return None
+
+
+def _write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+
+
+def _publish_markdown(text: str, path: Path | None) -> None:
+    """Write Markdown to ``path`` and, inside GitHub Actions, to the job summary."""
+    if not text.strip():
+        return
+    if path is not None:
+        _write_text(path, text)
+    summary = os.environ.get("GITHUB_STEP_SUMMARY")
+    if summary:
+        with open(summary, "a", encoding="utf-8") as fh:
+            fh.write(text + "\n")
 
 
 def _run_with_progress(ev: Eval, overrides: dict[str, object], *, quiet: bool) -> ExperimentResult:
@@ -218,13 +339,9 @@ def report(
     except (RunNotFoundError, AmbiguousRunIdError) as exc:
         _fail(exc.args[0])
     if as_json:
-        console.print_json(
-            data={
-                "experiment": result.experiment.model_dump(mode="json"),
-                "summary": result.summary.model_dump(mode="json"),
-                "results": [r.model_dump(mode="json") for r in result.results],
-            }
-        )
+        from agenteval.evals.compare import to_json_payload
+
+        console.print_json(json.dumps(to_json_payload(result)))
     else:
         console.print(render_experiment(result, max_failures=max_failures))
 
@@ -271,3 +388,87 @@ def init(
 def _fail(message: str, *, code: int = 1) -> NoReturn:
     err_console.print(f"[bold red]error:[/] {message}")
     raise typer.Exit(code)
+
+
+ExperimentRefArg = Annotated[
+    str,
+    typer.Argument(help="Experiment id, unique prefix, name, 'latest', or a results .json file."),
+]
+
+
+def _load_pair(
+    baseline: str, candidate: str, eval_name: str | None
+) -> tuple[ExperimentResult, ExperimentResult]:
+    from agenteval.evals.compare import ComparisonError, load_experiment
+
+    try:
+        cand = load_experiment(candidate, name=eval_name)
+        base = load_experiment(baseline, name=eval_name or cand.experiment.name)
+    except (ComparisonError, RunNotFoundError, AmbiguousRunIdError) as exc:
+        _fail(exc.args[0], code=2)
+    return base, cand
+
+
+@app.command("compare")
+def compare_cmd(
+    baseline: ExperimentRefArg,
+    candidate: ExperimentRefArg = "latest",
+    eval_name: Annotated[
+        str | None,
+        typer.Option("--eval", "-e", help="Pick this eval from multi-experiment .json files."),
+    ] = None,
+    alpha: AlphaOpt = 0.05,
+    max_tasks: Annotated[int, typer.Option(help="Regressed/fixed tasks to list.")] = 10,
+    markdown: MarkdownOpt = None,
+) -> None:
+    """Compare two experiments task by task (paired statistics)."""
+    from agenteval.evals.compare import ComparisonError, compare
+
+    base, cand = _load_pair(baseline, candidate, eval_name)
+    try:
+        comp = compare(base, cand, alpha=alpha)
+    except ComparisonError as exc:
+        _fail(str(exc), code=2)
+    console.print(render_comparison(comp, max_tasks=max_tasks))
+    _publish_markdown(comparison_markdown(comp, max_tasks=max_tasks), markdown)
+
+
+@app.command("gate")
+def gate_cmd(
+    baseline: ExperimentRefArg,
+    candidate: ExperimentRefArg = "latest",
+    eval_name: Annotated[
+        str | None,
+        typer.Option("--eval", "-e", help="Pick this eval from multi-experiment .json files."),
+    ] = None,
+    alpha: AlphaOpt = 0.05,
+    max_drop: MaxDropOpt = 0.0,
+    max_latency_increase: MaxLatencyOpt = None,
+    max_cost_increase: MaxCostOpt = None,
+    overall_only: Annotated[
+        bool, typer.Option(help="Gate on the overall pass rate only, not each evaluator.")
+    ] = False,
+    max_tasks: Annotated[int, typer.Option(help="Regressed/fixed tasks to list.")] = 10,
+    markdown: MarkdownOpt = None,
+) -> None:
+    """Exit 1 if the candidate regressed significantly against the baseline (for CI)."""
+    from agenteval.evals.compare import ComparisonError, GatePolicy, compare, gate
+
+    base, cand = _load_pair(baseline, candidate, eval_name)
+    policy = GatePolicy(
+        alpha=alpha,
+        max_drop=max_drop,
+        max_latency_increase=max_latency_increase,
+        max_cost_increase=max_cost_increase,
+        evaluators=not overall_only,
+    )
+    try:
+        verdict = gate(compare(base, cand, alpha=alpha), policy)
+    except ComparisonError as exc:
+        _fail(str(exc), code=2)
+    console.print(render_comparison(verdict.comparison, verdict, max_tasks=max_tasks))
+    _publish_markdown(
+        comparison_markdown(verdict.comparison, verdict, max_tasks=max_tasks), markdown
+    )
+    if not verdict.passed:
+        raise typer.Exit(1)

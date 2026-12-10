@@ -185,3 +185,38 @@ def render_experiment_list(results: list[ExperimentResult]) -> Table:
             rec.created_at.strftime("%m-%d %H:%M:%S"),
         )
     return table
+
+
+def experiment_markdown(result: ExperimentResult, *, max_failures: int = 10) -> str:
+    """A short Markdown summary (for GitHub job summaries and PR comments)."""
+    summary = result.summary
+    exp = result.experiment
+    lines = [
+        f"### agenteval: {exp.name}",
+        "",
+        f"**{format_rate(summary.pass_rate)}** of {summary.n_runs} runs passed "
+        f"{format_ci(summary.ci_low, summary.ci_high)}"
+        + (f" · {summary.n_agent_errors} agent errors" if summary.n_agent_errors else ""),
+        "",
+    ]
+    if summary.evaluators:
+        lines += ["| evaluator | pass rate | pass | fail | error |", "|---|---:|---:|---:|---:|"]
+        for ev in summary.evaluators:
+            lines.append(
+                f"| {ev.name} | {format_rate(ev.pass_rate)} | {ev.passed} | {ev.failed} | "
+                f"{ev.errored} |"
+            )
+    failures = result.failures()
+    if failures:
+        lines += [
+            "",
+            f"<details><summary>Failures ({len(failures)})</summary>",
+            "",
+            "| task | why |",
+            "|---|---|",
+        ]
+        for r in failures[:max_failures]:
+            why = _why(r).plain.replace("|", r"\|").replace("\n", " ")
+            lines.append(f"| `{r.task_id}` | {why} |")
+        lines += ["", "</details>"]
+    return "\n".join(lines) + "\n"
