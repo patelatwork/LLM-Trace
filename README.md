@@ -151,6 +151,69 @@ same runs, it also shows their agreement with each other, the realistic ceiling 
 judge. As a rule of thumb, a kappa above 0.6 ("substantial") is good enough to trust.
 Label at least 30 runs, and 50 or more is better.
 
+## Testing the eval suite: mutation testing
+
+A suite that passes your agent tells you little until you know it would *fail* a broken
+one. `agenteval mutate` breaks the agent on purpose, in the ways agents really fail, and
+checks whether the suite notices:
+
+```bash
+agenteval mutate evals/
+```
+
+```
+Mutation testing: prices
+baseline         100.0% pass rate, 10/10 tasks passing
+detection rate   87.5%  7/8 mutants caught
+kill rate        87.5%  7/8 would fail the regression gate
+false positives  0.0%   0/2 re-runs of the unchanged agent flipped a task
+
+Gaps in the suite (1)
+  hallucinate: invented claims go unnoticed: use exact_match, or an llm_judge whose
+  rubric forbids claims not supported by the reference or the tools
+```
+
+| Mutant | Breaks the agent by |
+|---|---|
+| `empty_output`, `truncate`, `refuse` | returning nothing, half an answer, or a refusal |
+| `wrong_numbers` | changing every number in the answer |
+| `hallucinate` | appending an invented policy claim |
+| `crash` | raising an exception |
+| `tool_error:<tool>`, `tool_empty:<tool>` | making a tool fail, or return nothing (one pair per `@tool` the agent calls) |
+
+Each mutant is scored against the baseline task by task. It is **killed** if the
+regression gate would fail, **caught** if some passing tasks fail but too few for
+significance, and **survived** if nothing changed. A survivor is a gap in the suite and
+comes with a hint on what to add. A mutant that never changed anything (no numbers to
+perturb, for example) is "not exercised" and is left out of the rates.
+
+The **detection rate** is the share of mutants caught or killed. Mutants replay the
+baseline's recorded tool and LLM calls (frozen-all), so each run is cheap, deterministic
+and differs from the baseline only by the mutation. LLM judges still run on the mutated
+output. The **false-positive rate** comes from `--null-runs N` (default 2) live re-runs
+of the unchanged agent. It shows how often the same alarms fire when nothing is wrong,
+and lists the flaky tasks.
+
+Options:
+
+- `-m 'tool_*'` picks mutants.
+- `-b latest` reuses a stored run as the baseline.
+- `--live` runs mutants without replay.
+- `--min-detection 0.8` fails CI below the bar.
+- `--json` and `--markdown FILE` give output for scripts and job summaries.
+
+Mutant runs are not stored, so `--baseline previous` stays correct. Add domain-specific
+mutants with `Eval(..., mutants=[...])`:
+
+```python
+from agenteval.evals import mutant
+
+@mutant("wrong_currency", hint="currency is not checked")
+def wrong_currency(output):
+    """dollars become euros"""
+    return output.replace("$", "EUR ")
+```
+
 ## Catching regressions
 
 A pass rate on its own can't tell you whether a change made the agent worse: LLM agents are
@@ -290,6 +353,7 @@ with agenteval.run():
 | `agenteval diff RUN_A RUN_B` | Line up two runs' tool/LLM calls and show where they diverge |
 | `agenteval labels add [EXP]` | Label runs by hand, blind to the judge (`--rubric`, `--labeler`, `--limit`, `--relabel`); `labels export -o FILE.csv` / `labels import FILE.csv` for spreadsheets |
 | `agenteval calibrate [EXP]` | Agreement between an LLM judge and human labels: Cohen's kappa with CI, confusion matrix, disagreements; `--min-kappa`, `--json` |
+| `agenteval mutate TARGET` | Mutation-test the suite: detection rate, false-positive rate, gaps (`-m PATTERN`, `--null-runs`, `-b EXP`, `--live`, `--min-detection`, `--list`, `--json`, `--markdown`) |
 | `agenteval experiments` | Recent experiments with their pass rates |
 | `agenteval report [EXP] [--json]` | Summary and failures of an experiment (id, id prefix, name or `latest`); `--json` output works as a baseline file |
 | `agenteval runs` | Recent individual runs |
@@ -321,6 +385,6 @@ uv run mypy
 3. Replay engine (frozen-tools / frozen-all / fork-at-step) and divergence tracking (done)
 4. Paired statistics, `compare`, `gate`, PR-comment GitHub Action (done)
 5. LLM judge, human labels, `calibrate` (Cohen's kappa) (done)
-6. Mutation harness: detection rate and false-positive rate
+6. Mutation harness: detection rate and false-positive rate (done)
 7. Web UI (FastAPI + React)
 8. Docker compose and docs

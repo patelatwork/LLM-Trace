@@ -41,4 +41,5 @@ AGENTEVAL_HASH_ERROR_EVENT = "agenteval.input_hash_failed"
 AGENTEVAL_REPLAY_SOURCE = "agenteval.replay.source"  # "recorded" or "live"
 AGENTEVAL_REPLAY_STEP = "agenteval.replay.step"
 AGENTEVAL_REPLAY_OF_SPAN = "agenteval.replay.of_span"
+AGENTEVAL_MUTATION = "agenteval.mutation"  # name of the mutant that changed this call
 AGENTEVAL_OUTPUT_CAPTURED = "agenteval.output_captured"  # False when capture_output=False

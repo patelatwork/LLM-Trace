@@ -20,7 +20,7 @@ from agenteval.cli.eval_render import (
     render_experiment,
     render_experiment_list,
 )
-from agenteval.cli.render import render_run, render_run_list
+from agenteval.cli.render import ACCENT, render_run, render_run_list
 from agenteval.cli.replay_render import render_diff, render_replay, render_steps
 from agenteval.config import get_settings
 from agenteval.store import db
@@ -923,3 +923,166 @@ def calibrate(
             f"{'undefined' if cal.kappa is None else f'{cal.kappa:.3f}'} < {min_kappa}"
         )
         raise typer.Exit(1)
+
+
+# -- mutation testing ------------------------------------------------------------------------
+
+
+@app.command()
+def mutate(
+    target: Annotated[
+        str,
+        typer.Argument(
+            help="Eval file (.py), directory of eval_*.py files, or module[:name].",
+            show_default=False,
+        ),
+    ],
+    only: Annotated[
+        list[str] | None,
+        typer.Option("--eval", "-e", help="Test only evals with this name (repeatable)."),
+    ] = None,
+    mutants: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--mutant", "-m", help="Mutants to run, by name or pattern like 'tool_*' (repeatable)."
+        ),
+    ] = None,
+    null_runs: Annotated[
+        int,
+        typer.Option(help="Live re-runs of the unchanged agent, for the false-positive rate."),
+    ] = 2,
+    live: Annotated[
+        bool,
+        typer.Option(
+            "--live", help="Run mutants live instead of replaying the baseline's recorded calls."
+        ),
+    ] = False,
+    baseline: Annotated[
+        str | None,
+        typer.Option(
+            "--baseline",
+            "-b",
+            help="Reuse a stored experiment of the eval ('latest', id or name) as the baseline "
+            "instead of running a fresh one.",
+        ),
+    ] = None,
+    limit: Annotated[
+        int | None, typer.Option("--limit", "-l", help="Use only the first N tasks.")
+    ] = None,
+    concurrency: Annotated[
+        int | None, typer.Option("--concurrency", "-j", help="Tasks to run in parallel.")
+    ] = None,
+    alpha: AlphaOpt = 0.05,
+    max_drop: MaxDropOpt = 0.0,
+    min_detection: Annotated[
+        float | None,
+        typer.Option(help="Exit 1 if an eval's detection rate is below this (0-1)."),
+    ] = None,
+    list_only: Annotated[
+        bool, typer.Option("--list", help="List the built-in mutants and exit.")
+    ] = False,
+    as_json: Annotated[bool, typer.Option("--json", help="Print reports as JSON.")] = False,
+    markdown: MarkdownOpt = None,
+) -> None:
+    """Test the eval suite itself: break the agent on purpose and see if the suite notices.
+
+    Reports the detection rate (mutants caught) and the false-positive rate (how often
+    re-runs of the unchanged agent trip the same alarms), with the gaps in the suite.
+    """
+    from rich.table import Table
+
+    from agenteval.cli.mutate_render import (
+        mutation_markdown,
+        mutation_payload,
+        render_mutation_report,
+    )
+    from agenteval.evals.compare import GatePolicy
+    from agenteval.evals.discovery import DiscoveryError, discover
+    from agenteval.evals.mutate import OUTPUT_MUTANTS, mutation_test
+
+    if list_only:
+        table = Table(box=None, pad_edge=False, header_style=f"bold {ACCENT}")
+        table.add_column("mutant")
+        table.add_column("what it does")
+        for m in OUTPUT_MUTANTS:
+            table.add_row(m.name, m.description)
+        table.add_row(
+            "tool_error:<tool>", "every call to the tool fails (one per tool the agent uses)"
+        )
+        table.add_row("tool_empty:<tool>", "the tool returns an empty result")
+        console.print(table)
+        return
+    if min_detection is not None and not 0 <= min_detection <= 1:
+        _fail("--min-detection must be between 0 and 1", code=2)
+    if null_runs < 0:
+        _fail("--null-runs must be >= 0", code=2)
+    try:
+        evals = discover(target)
+    except DiscoveryError as exc:
+        _fail(str(exc), code=2)
+    if only:
+        unknown = set(only) - {e.name for e in evals}
+        if unknown:
+            names = ", ".join(sorted(e.name for e in evals))
+            _fail(f"no eval named {', '.join(sorted(unknown))} (found: {names})", code=2)
+        evals = [e for e in evals if e.name in set(only)]
+
+    policy = GatePolicy(alpha=alpha, max_drop=max_drop)
+    problems: list[str] = []
+    payload = []
+    markdown_parts = []
+    for ev in evals:
+        base = None
+        if baseline is not None:
+            base = _stored_experiment(baseline, ev.name)
+
+        def progress(label: str, index: int, total: int, name: str = ev.name) -> None:
+            if as_json:
+                return
+            step = f"[{index}/{total}] " if total else ""
+            err_console.print(f"[grey62]{name}: {step}{label}[/]")
+
+        try:
+            report = mutation_test(
+                ev,
+                mutants=mutants,
+                baseline=base,
+                null_runs=null_runs,
+                replay=not live,
+                policy=policy,
+                limit=limit,
+                concurrency=concurrency,
+                on_progress=progress,
+            )
+        except ValueError as exc:
+            _fail(f"{ev.name}: {exc}", code=2)
+        payload.append(mutation_payload(report))
+        markdown_parts.append(mutation_markdown(report))
+        if not as_json:
+            console.print(render_mutation_report(report))
+            console.print()
+        rate = report.detection_rate
+        if min_detection is not None and (rate is None or rate < min_detection):
+            problems.append(
+                f"{ev.name}: detection rate {format_rate(rate)} < {format_rate(min_detection)}"
+            )
+    if as_json:
+        console.print_json(json.dumps(payload))
+    _publish_markdown("\n".join(markdown_parts), markdown)
+    if problems:
+        err_console.print("[bold red]failed:[/]\n  " + "\n  ".join(problems))
+        raise typer.Exit(1)
+
+
+def _stored_experiment(ref: str, name: str) -> ExperimentResult:
+    from agenteval.store.evals import open_eval_repository
+
+    repo = open_eval_repository()
+    try:
+        exp_id = repo.resolve_experiment(name if ref in (PREVIOUS, "latest") else ref)
+        result = repo.get_experiment(exp_id)
+    except (RunNotFoundError, AmbiguousRunIdError) as exc:
+        _fail(f"{name}: no baseline: {exc.args[0]}")
+    if result.experiment.name != name:
+        _fail(f"baseline {ref!r} is an experiment of {result.experiment.name!r}, not {name!r}")
+    return result

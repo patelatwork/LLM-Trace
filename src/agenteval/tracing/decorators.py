@@ -11,6 +11,7 @@ from typing import Any, ParamSpec, TypeVar, cast, overload
 from agenteval.tracing import semconv
 from agenteval.tracing.context import ActiveSpan, span
 from agenteval.tracing.hashing import input_hash
+from agenteval.tracing.mutation import FaultAction, MutationError, empty_like, fault_for
 from agenteval.tracing.replay import RecordedError, current_session, mark_span, restore
 from agenteval.tracing.schema import SpanKind, ToolPolicy
 from agenteval.tracing.serialize import NotSerializableError
@@ -103,19 +104,26 @@ def tool(
     name: str | None = None,
     /,
     *,
-    policy: ToolPolicy,
+    policy: ToolPolicy | str,
     hash_exclude: Sequence[str] = (),
     capture_output: bool = True,
 ) -> Callable[[Callable[P, R]], Callable[P, R]]:
     """Record calls as ``tool`` spans keyed by a canonical hash of the bound arguments.
 
     ``policy`` is required: replay must know whether a call it has no recording for is
-    safe to run live. ``hash_exclude`` names argument paths (``"request_id"``,
-    ``"options.trace_id"``) that vary between runs without changing the call's meaning.
+    safe to run live (``"read_only"`` or ``"side_effecting"``). ``hash_exclude`` names
+    argument paths (``"request_id"``, ``"options.trace_id"``) that vary between runs
+    without changing the call's meaning.
     """
 
+    try:
+        resolved = ToolPolicy(policy)
+    except ValueError:
+        choices = ", ".join(repr(p.value) for p in ToolPolicy)
+        raise ValueError(f"tool policy must be one of {choices}, got {policy!r}") from None
+
     def decorate(func: Callable[P, R]) -> Callable[P, R]:
-        spec = ToolSpec(name or func.__name__, policy, tuple(hash_exclude))
+        spec = ToolSpec(name or func.__name__, resolved, tuple(hash_exclude))
         wrapper = _wrap(
             func,
             _Options(
@@ -157,12 +165,12 @@ def _wrap(func: Callable[P, R], opts: _Options) -> Callable[P, R]:
             with span(opts.name, opts.kind, **opts.attributes) as active:
                 _on_start(active, signature, args, kwargs, opts)
                 served = _from_recording(active, opts, func)
+                faulty = _inject_fault(active, opts)
                 if served is not _LIVE:
-                    return served
-                result = await async_func(*args, **kwargs)
-                if opts.capture_output:
-                    active.set_output(result)
-                return result
+                    result = served
+                else:
+                    result = await async_func(*args, **kwargs)
+                return _finish(active, opts, result, live=served is _LIVE, faulty=faulty)
 
         return cast("Callable[P, R]", async_wrapper)
 
@@ -171,12 +179,9 @@ def _wrap(func: Callable[P, R], opts: _Options) -> Callable[P, R]:
         with span(opts.name, opts.kind, **opts.attributes) as active:
             _on_start(active, signature, args, kwargs, opts)
             served = _from_recording(active, opts, func)
-            if served is not _LIVE:
-                return cast("R", served)
-            result = func(*args, **kwargs)
-            if opts.capture_output:
-                active.set_output(result)
-            return result
+            faulty = _inject_fault(active, opts)
+            result = served if served is not _LIVE else func(*args, **kwargs)
+            return cast("R", _finish(active, opts, result, live=served is _LIVE, faulty=faulty))
 
     return wrapper
 
@@ -208,6 +213,28 @@ def _on_start(
 
 
 _LIVE: Any = object()
+
+
+def _inject_fault(active: ActiveSpan, opts: _Options) -> bool:
+    """Under mutation testing, fail this call or mark it to return empty."""
+    found = fault_for(opts.kind, opts.name)
+    if found is None:
+        return False
+    injection, fault = found
+    injection.hit()
+    active.set_attribute(semconv.AGENTEVAL_MUTATION, injection.name)
+    if fault.action is FaultAction.ERROR:
+        raise MutationError(f"{opts.name} failed (injected by mutant {injection.name!r})")
+    return True
+
+
+def _finish(active: ActiveSpan, opts: _Options, result: Any, *, live: bool, faulty: bool) -> Any:
+    if faulty:
+        result = empty_like(result)
+        active.set_output(result)
+    elif live and opts.capture_output:
+        active.set_output(result)
+    return result
 
 
 def _from_recording(active: ActiveSpan, opts: _Options, func: Callable[..., Any]) -> Any:

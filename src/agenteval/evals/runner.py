@@ -24,12 +24,14 @@ from agenteval.evals.replay import ReplayPlan, replay_summary
 from agenteval.evals.results import ExperimentRecord, ExperimentResult, ScoreRecord, TaskResult
 from agenteval.evals.suite import Suite, Task, load_suite
 from agenteval.tracing.context import run, span
+from agenteval.tracing.mutation import Injection, injecting
 from agenteval.tracing.replay import replaying
 from agenteval.tracing.schema import SpanKind
 from agenteval.tracing.sinks import MemorySink
 
 if TYPE_CHECKING:
     from agenteval.config import Settings
+    from agenteval.evals.mutate import Mutant
     from agenteval.store.evals import EvalRepository
 
 Agent = Callable[..., Any]
@@ -56,6 +58,8 @@ class Eval:
     # Set by discovery: the file this eval was loaded from (lets `agenteval replay` find
     # the agent again).
     source: str | None = field(default=None, repr=False, compare=False)
+    # Extra mutants for `agenteval mutate`, on top of the built-in ones.
+    mutants: Sequence[Mutant] = ()
 
     def run(self, **overrides: Any) -> ExperimentResult:
         """Run now. Keyword overrides go to :func:`evaluate` (e.g. ``limit=5``)."""
@@ -86,6 +90,7 @@ def evaluate(
     on_result: OnResult | None = None,
     replay: ReplayPlan | None = None,
     source: str | None = None,
+    mutation: Injection | None = None,
 ) -> ExperimentResult:
     """Run ``agent`` on each task ``repeats`` times, score each run, and return the results.
 
@@ -129,6 +134,7 @@ def evaluate(
             "metadata": dict(metadata or {}),
             **({"source": source} if source else {}),
             **({"replay": replay.describe()} if replay is not None else {}),
+            **({"mutant": mutation.name} if mutation is not None else {}),
         },
     )
 
@@ -146,7 +152,10 @@ def evaluate(
     results: list[TaskResult] = []
     with ThreadPoolExecutor(max_workers=concurrency, thread_name_prefix="agenteval") as pool:
         futures: dict[Future[_Outcome], tuple[Task, int]] = {
-            pool.submit(_run_one, record, suite, task, r, call, agent, scorers, replay): (task, r)
+            pool.submit(_run_one, record, suite, task, r, call, agent, scorers, replay, mutation): (
+                task,
+                r,
+            )
             for task, r in jobs
         }
         try:
@@ -181,6 +190,7 @@ def _run_one(
     agent: Agent,
     scorers: Sequence[Evaluator],
     replay: ReplayPlan | None = None,
+    mutation: Injection | None = None,
 ) -> _Outcome:
     sink = MemorySink()
     output: Any = None
@@ -200,10 +210,13 @@ def _run_one(
         with (
             block,
             replaying(session) if session is not None else nullcontext(),
+            injecting(mutation),
             span(_qualname(agent).rsplit(".", 1)[-1], SpanKind.CHAIN) as root,
         ):
             root.set_input(task.input)
             output = call(task.input)
+            if mutation is not None:
+                output = mutation.apply_output(output)
             root.set_output(output)
     except Exception:  # recorded on the run; the experiment carries on
         pass

@@ -20,6 +20,14 @@ from agenteval.evals.evaluators import (
     valid_json,
 )
 from agenteval.evals.judge import JudgeBackend, JudgeError, JudgeResponse, LLMJudge, llm_judge
+from agenteval.evals.mutate import (
+    Mutant,
+    MutantResult,
+    MutantStatus,
+    MutationReport,
+    mutant,
+    mutation_test,
+)
 from agenteval.evals.results import (
     EvaluatorSummary,
     ExperimentRecord,
@@ -44,6 +52,10 @@ __all__ = [
     "JudgeError",
     "JudgeResponse",
     "LLMJudge",
+    "Mutant",
+    "MutantResult",
+    "MutantStatus",
+    "MutationReport",
     "Score",
     "ScoreRecord",
     "Suite",
@@ -59,6 +71,8 @@ __all__ = [
     "max_latency",
     "max_llm_calls",
     "max_tokens",
+    "mutant",
+    "mutation_test",
     "no_error",
     "numeric_close",
     "regex",
