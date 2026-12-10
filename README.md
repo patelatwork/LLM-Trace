@@ -76,6 +76,7 @@ positional argument.
 | `tool_called(name, min_times, max_times)` / `tool_not_called(name)` | the trace shows the right tool usage |
 | `max_llm_calls(n)` | at most `n` LLM calls (catches loops) |
 | `max_latency(ms)` / `max_cost(usd)` / `max_tokens(n)` | the run stayed within budget |
+| `llm_judge(rubric, scale=None, threshold=None)` | a model grading against your rubric says so; see [LLM judges](#llm-judges) |
 
 **Custom evaluators** are functions decorated with `@agenteval.evaluator` that take any of
 `output`, `expected`, `input`, `metadata`, `task`, `error`, `run`, `spans` and `ctx`, and
@@ -86,6 +87,69 @@ Bump `version=` when you change an evaluator's logic so old and new scores stay 
 From Python, `support.run(limit=10)` or `agenteval.evaluate(...)` returns an
 `ExperimentResult` (`.summary`, `.results`, `.failures()`); pass `store=False` to skip the
 database.
+
+## LLM judges
+
+Open-ended answers ("is this reply helpful and accurate?") can't be checked with
+`exact_match`. An LLM judge grades each output against a rubric you write:
+
+```python
+from agenteval.evals import llm_judge
+
+support = agenteval.Eval(
+    name="support",
+    data="evals/data/tickets.jsonl",
+    agent=answer,
+    evaluators=[
+        llm_judge(
+            "The reply resolves the customer's issue, agrees with the reference answer "
+            "on the facts, and does not invent policies or prices.",
+            name="resolves",
+        ),
+    ],
+)
+```
+
+The judge sees the task input, the reference (`expected`, when present) and the output.
+It reasons first and returns its verdict through structured output, so there is no reply
+to parse. Its reasoning becomes the score's reason in `report`. Use `scale=(1, 5)` for a
+graded score (pass at `threshold=`, by default the top two-thirds), and
+`include=[..., "tools"]` to show it the run's tool calls too. Judge spend is reported
+separately from agent cost. Bump `version=` whenever you edit the rubric.
+
+The default backend is Claude Opus 5.5 (`claude-opus-5-5`), with server-side refusal
+fallbacks and the rubric prompt-cached across tasks:
+
+```bash
+pip install 'agenteval[anthropic]'
+ant auth login        # or set ANTHROPIC_API_KEY
+```
+
+`llm_judge(..., model="claude-sonnet-5-5")` picks another Claude model. For any other
+provider, pass `backend=fn`, where `fn(system, prompt, schema)` returns a dict matching
+the JSON schema. A refusal, a truncated reply, or a verdict outside the schema becomes an
+errored score. It is never counted as a pass or a fail.
+
+### Calibrating a judge against humans
+
+A judge is only worth gating on if it agrees with people. Label a sample of runs and
+measure the agreement:
+
+```bash
+agenteval labels add latest                   # interactive and blind to the judge: p / f / skip, optional note
+agenteval labels export latest -o labels.csv  # ...or label in a spreadsheet
+agenteval labels import labels.csv --rubric resolves
+agenteval calibrate latest                    # Cohen's kappa, confusion matrix, disagreements
+agenteval calibrate latest --min-kappa 0.6    # exits 1 below the bar (for CI)
+```
+
+`calibrate` reports Cohen's kappa, which is agreement corrected for chance. Scales of
+three or more points use quadratic weighting, so near-misses earn partial credit. It
+also shows a bootstrap 95% CI and each disagreement with the judge's reasoning next to
+the labeler's note, which makes it easy to fix the rubric. When two people labeled the
+same runs, it also shows their agreement with each other, the realistic ceiling for any
+judge. As a rule of thumb, a kappa above 0.6 ("substantial") is good enough to trust.
+Label at least 30 runs, and 50 or more is better.
 
 ## Catching regressions
 
@@ -224,6 +288,8 @@ with agenteval.run():
 | `agenteval run ... --replay REF` | Re-run each task against its recorded run in experiment `REF` (`previous`, id or name); `--mode`, `--fork-at` |
 | `agenteval replay RUN` | Re-run one recorded run (`--mode`, `--fork-at`, `--list`, `--agent file.py:name`) and report divergence |
 | `agenteval diff RUN_A RUN_B` | Line up two runs' tool/LLM calls and show where they diverge |
+| `agenteval labels add [EXP]` | Label runs by hand, blind to the judge (`--rubric`, `--labeler`, `--limit`, `--relabel`); `labels export -o FILE.csv` / `labels import FILE.csv` for spreadsheets |
+| `agenteval calibrate [EXP]` | Agreement between an LLM judge and human labels: Cohen's kappa with CI, confusion matrix, disagreements; `--min-kappa`, `--json` |
 | `agenteval experiments` | Recent experiments with their pass rates |
 | `agenteval report [EXP] [--json]` | Summary and failures of an experiment (id, id prefix, name or `latest`); `--json` output works as a baseline file |
 | `agenteval runs` | Recent individual runs |
@@ -254,7 +320,7 @@ uv run mypy
    agent on Spider as a worked example (pending)
 3. Replay engine (frozen-tools / frozen-all / fork-at-step) and divergence tracking (done)
 4. Paired statistics, `compare`, `gate`, PR-comment GitHub Action (done)
-5. LLM judge, human labels, `calibrate` (Cohen's kappa)
+5. LLM judge, human labels, `calibrate` (Cohen's kappa) (done)
 6. Mutation harness: detection rate and false-positive rate
 7. Web UI (FastAPI + React)
 8. Docker compose and docs

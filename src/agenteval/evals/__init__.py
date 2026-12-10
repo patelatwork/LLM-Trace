@@ -19,6 +19,7 @@ from agenteval.evals.evaluators import (
     tool_not_called,
     valid_json,
 )
+from agenteval.evals.judge import JudgeBackend, JudgeError, JudgeResponse, LLMJudge, llm_judge
 from agenteval.evals.results import (
     EvaluatorSummary,
     ExperimentRecord,
@@ -39,6 +40,10 @@ __all__ = [
     "ExperimentResult",
     "ExperimentSummary",
     "FunctionEvaluator",
+    "JudgeBackend",
+    "JudgeError",
+    "JudgeResponse",
+    "LLMJudge",
     "Score",
     "ScoreRecord",
     "Suite",
@@ -49,6 +54,7 @@ __all__ = [
     "evaluate",
     "evaluator",
     "exact_match",
+    "llm_judge",
     "max_cost",
     "max_latency",
     "max_llm_calls",

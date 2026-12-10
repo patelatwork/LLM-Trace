@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
@@ -16,7 +17,7 @@ from agenteval.evals.results import (
     ScoreRecord,
     TaskResult,
 )
-from agenteval.store.models import Experiment, Run, Score, Suite, Task
+from agenteval.store.models import Experiment, HumanLabel, Run, Score, Suite, Task
 from agenteval.store.repositories import (
     LATEST,
     RunNotFoundError,
@@ -36,6 +37,19 @@ ERRORED_KEY = "$errored"
 
 class SuiteVersionConflictError(ValueError):
     pass
+
+
+@dataclass(frozen=True)
+class LabelRecord:
+    """A human's verdict on one run, for the evaluator (rubric) it calibrates."""
+
+    run_id: UUID
+    rubric: str
+    labeler: str
+    passed: bool | None = None
+    score: float | None = None  # on the judge's raw scale, for scale judges
+    note: str | None = None
+    task_id: str | None = None
 
 
 class EvalRepository:
@@ -104,6 +118,65 @@ class EvalRepository:
         with self._sessions.begin() as session:
             self.runs.add(session, run, spans)
             session.add_all(_score_row(run.run_id, s) for s in scores)
+
+    def save_label(self, label: LabelRecord) -> None:
+        """Insert or replace one labeler's label for a run under a rubric."""
+        with self._sessions.begin() as session:
+            row = session.scalar(
+                select(HumanLabel).where(
+                    HumanLabel.run_id == label.run_id,
+                    HumanLabel.rubric == label.rubric,
+                    HumanLabel.labeler == label.labeler,
+                )
+            )
+            if row is None:
+                if session.get(Run, label.run_id) is None:
+                    raise RunNotFoundError(f"no run {label.run_id}")
+                row = HumanLabel(
+                    id=uuid7(),
+                    run_id=label.run_id,
+                    rubric=label.rubric[:100],
+                    labeler=label.labeler[:100],
+                )
+                session.add(row)
+            row.passed = label.passed
+            row.score = label.score
+            row.note = label.note
+            row.created_at = datetime.now(UTC)
+
+    def labels_for(self, experiment_id: UUID, rubric: str) -> list[LabelRecord]:
+        with self._sessions() as session:
+            rows: Sequence[tuple[HumanLabel, dict[str, Any] | None]] = session.execute(
+                select(HumanLabel, Run.metadata_json)
+                .join(Run, HumanLabel.run_id == Run.id)
+                .where(Run.experiment_id == experiment_id, HumanLabel.rubric == rubric)
+                .order_by(HumanLabel.created_at)
+            ).all()
+        records = []
+        for label, meta in rows:
+            info = meta or {}
+            records.append(
+                LabelRecord(
+                    run_id=label.run_id,
+                    rubric=label.rubric,
+                    labeler=label.labeler,
+                    passed=label.passed,
+                    score=label.score,
+                    note=label.note,
+                    task_id=str(info.get("task", "")) or None,
+                )
+            )
+        return records
+
+    def task_expected(self, task_id: UUID) -> Any:
+        with self._sessions() as session:
+            task = session.get(Task, task_id)
+            return task.expected_json if task is not None else None
+
+    def experiment_of_run(self, run_id: UUID) -> UUID | None:
+        with self._sessions() as session:
+            run = session.get(Run, run_id)
+            return run.experiment_id if run is not None else None
 
     # -- reads -------------------------------------------------------------------------
 

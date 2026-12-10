@@ -76,6 +76,7 @@ class ExperimentSummary(BaseModel):
     total_cost_usd: float | None
     total_input_tokens: int | None
     total_output_tokens: int | None
+    judge_cost_usd: float | None = None  # spent by LLM-judge evaluators, not the agent
 
 
 class ExperimentRecord(BaseModel):
@@ -127,7 +128,18 @@ def summarize(results: list[TaskResult]) -> ExperimentSummary:
         total_cost_usd=sum(costs) if costs else None,
         total_input_tokens=sum(in_tokens) if in_tokens else None,
         total_output_tokens=sum(out_tokens) if out_tokens else None,
+        judge_cost_usd=_judge_cost(results),
     )
+
+
+def _judge_cost(results: list[TaskResult]) -> float | None:
+    costs = [
+        float(s.details["judge_cost_usd"])
+        for r in results
+        for s in r.scores
+        if isinstance(s.details.get("judge_cost_usd"), (int, float))
+    ]
+    return sum(costs) if costs else None
 
 
 def _evaluator_summaries(results: list[TaskResult]) -> list[EvaluatorSummary]:

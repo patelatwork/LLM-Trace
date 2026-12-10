@@ -15,6 +15,7 @@ dependencies = [
 
 [project.optional-dependencies]
 langgraph = ["langchain-core>=0.3"]
+anthropic = ["anthropic>=0.75"]
 
 [project.scripts]
 agenteval = "agenteval.cli.app:app"
@@ -59,7 +60,7 @@ files = ["src/agenteval"]
 plugins = ["pydantic.mypy"]
 
 [[tool.mypy.overrides]]
-module = ["langchain_core.*"]
+module = ["langchain_core.*", "anthropic", "anthropic.*"]
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]

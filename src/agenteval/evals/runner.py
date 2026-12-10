@@ -120,7 +120,7 @@ def evaluate(
         git_sha=git_sha,
         config={
             "agent": _qualname(agent),
-            "evaluators": [{"name": e.name, "version": e.version} for e in scorers],
+            "evaluators": [_describe(e) for e in scorers],
             "repeats": repeats,
             "concurrency": concurrency,
             "n_tasks": len(suite),
@@ -238,6 +238,12 @@ def _run_one(
         scores=scores,
     )
     return _Outcome(result=result, run=run_record, spans=spans)
+
+
+def _describe(ev: Evaluator) -> dict[str, Any]:
+    info = getattr(ev, "info", None)
+    extra = info() if callable(info) else {}
+    return {"name": ev.name, "version": ev.version, **extra}
 
 
 def _wants_errors(ev: Evaluator) -> bool:

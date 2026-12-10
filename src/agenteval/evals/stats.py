@@ -149,3 +149,102 @@ def holm(p_values: Sequence[float]) -> list[float]:
         running = max(running, min(1.0, (m - rank) * p_values[i]))
         adjusted[i] = running
     return adjusted
+
+
+def cohen_kappa(
+    a: Sequence[object], b: Sequence[object], *, weights: str | None = None
+) -> float | None:
+    """Cohen's kappa between two raters' labels (chance-corrected agreement).
+
+    ``weights="quadratic"`` gives the weighted kappa for ordinal labels (integers on a
+    scale), where near-misses count as partial agreement. Returns None when kappa is
+    undefined (no pairs, or both raters used one identical label throughout).
+    """
+    if len(a) != len(b):
+        raise ValueError("label sequences must have equal length")
+    n = len(a)
+    if n == 0:
+        return None
+    categories = sorted({*a, *b}, key=_label_key)
+    if weights is not None and weights != "quadratic":
+        raise ValueError("weights must be None or 'quadratic'")
+    index = {c: i for i, c in enumerate(categories)}
+    k = len(categories)
+    if k == 1:
+        return None
+    if weights == "quadratic":
+        values = [float(c) for c in categories]  # type: ignore[arg-type]
+        span = (max(values) - min(values)) or 1.0
+
+        def disagreement(i: int, j: int) -> float:
+            return ((values[i] - values[j]) / span) ** 2
+
+    else:
+
+        def disagreement(i: int, j: int) -> float:
+            return 0.0 if i == j else 1.0
+
+    observed = sum(disagreement(index[x], index[y]) for x, y in zip(a, b, strict=True)) / n
+    count_a = [0] * k
+    count_b = [0] * k
+    for x, y in zip(a, b, strict=True):
+        count_a[index[x]] += 1
+        count_b[index[y]] += 1
+    expected = sum(
+        count_a[i] * count_b[j] * disagreement(i, j) for i in range(k) for j in range(k)
+    ) / (n * n)
+    if expected == 0:
+        return None
+    return 1 - observed / expected
+
+
+def kappa_interval(
+    a: Sequence[object],
+    b: Sequence[object],
+    *,
+    weights: str | None = None,
+    confidence: float = 0.95,
+    n_boot: int = 2000,
+    seed: int = 0,
+) -> tuple[float, float] | None:
+    """Bootstrap confidence interval for :func:`cohen_kappa` (resampling pairs)."""
+    n = len(a)
+    if n < 2:
+        return None
+    rng = random.Random(seed)
+    pairs = list(zip(a, b, strict=True))
+    samples = []
+    for _ in range(n_boot):
+        drawn = rng.choices(pairs, k=n)
+        value = cohen_kappa([x for x, _ in drawn], [y for _, y in drawn], weights=weights)
+        if value is not None:
+            samples.append(value)
+    if len(samples) < n_boot // 2:
+        return None
+    samples.sort()
+    alpha = (1 - confidence) / 2
+    low = percentile(samples, 100 * alpha)
+    high = percentile(samples, 100 * (1 - alpha))
+    assert low is not None
+    assert high is not None
+    return (low, high)
+
+
+def kappa_label(kappa: float | None) -> str:
+    """Landis & Koch's descriptive bands."""
+    if kappa is None:
+        return "undefined"
+    if kappa < 0:
+        return "worse than chance"
+    for bound, label in ((0.2, "slight"), (0.4, "fair"), (0.6, "moderate"), (0.8, "substantial")):
+        if kappa <= bound:
+            return label
+    return "almost perfect"
+
+
+def _label_key(value: object) -> tuple[int, float, str]:
+    if isinstance(value, bool):
+        return (0, float(value), "")
+    if isinstance(value, (int, float)):
+        return (1, float(value), "")
+    return (2, 0.0, str(value))

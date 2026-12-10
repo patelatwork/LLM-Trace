@@ -12,6 +12,7 @@ from rich.console import Console
 from rich.progress import BarColumn, MofNCompleteColumn, Progress, TextColumn, TimeElapsedColumn
 
 from agenteval.cli import scaffold
+from agenteval.cli.calibrate_render import render_calibration
 from agenteval.cli.compare_render import comparison_markdown, render_comparison
 from agenteval.cli.eval_render import (
     experiment_markdown,
@@ -43,6 +44,11 @@ app = typer.Typer(
 )
 db_app = typer.Typer(help="Database schema management.", no_args_is_help=True)
 app.add_typer(db_app, name="db")
+labels_app = typer.Typer(
+    help="Human labels, to calibrate LLM judges against (see `agenteval calibrate`).",
+    no_args_is_help=True,
+)
+app.add_typer(labels_app, name="labels")
 
 console = Console()
 err_console = Console(stderr=True)
@@ -597,3 +603,323 @@ def _all_spans(tree: RunTree) -> list[SpanRecord]:
         out.append(node.span)
         stack.extend(node.children)
     return out
+
+
+# -- human labels and judge calibration ----------------------------------------------------
+
+RubricOpt = Annotated[
+    str | None,
+    typer.Option(
+        "--rubric",
+        "-r",
+        help="The evaluator to label/calibrate (default: the experiment's only LLM judge).",
+    ),
+]
+LabelerOpt = Annotated[
+    str | None, typer.Option(help="Your name for the labels (default: your OS user name).")
+]
+
+
+def _experiment_and_rubric(experiment: str, rubric: str | None) -> tuple[ExperimentResult, str]:
+    from agenteval.evals.calibrate import evaluator_info, judge_rubrics
+    from agenteval.store.evals import open_eval_repository
+
+    repo = open_eval_repository()
+    try:
+        result = repo.get_experiment(repo.resolve_experiment(experiment))
+    except (RunNotFoundError, AmbiguousRunIdError) as exc:
+        _fail(exc.args[0])
+    if rubric is None:
+        judges = judge_rubrics(result)
+        if len(judges) != 1:
+            found = ", ".join(judges) or "none"
+            _fail(f"pass --rubric NAME (LLM judges in this experiment: {found})", code=2)
+        rubric = judges[0]
+    elif evaluator_info(result, rubric) is None:
+        names = ", ".join(
+            str(e.get("name")) for e in result.experiment.config.get("evaluators", [])
+        )
+        _fail(f"experiment has no evaluator {rubric!r} (evaluators: {names})", code=2)
+    return result, rubric
+
+
+def _labeler(name: str | None) -> str:
+    if name:
+        return name
+    import getpass
+
+    try:
+        return getpass.getuser()
+    except Exception:
+        return "human"
+
+
+@labels_app.command("add")
+def labels_add(
+    experiment: Annotated[
+        str, typer.Argument(help="Experiment id, prefix, name, or 'latest'.")
+    ] = "latest",
+    rubric: RubricOpt = None,
+    labeler: LabelerOpt = None,
+    relabel: Annotated[bool, typer.Option(help="Also show runs you already labeled.")] = False,
+    limit: Annotated[int | None, typer.Option(help="Stop after N labels.")] = None,
+    max_chars: Annotated[int, typer.Option(help="Truncate each field on screen.")] = 2000,
+) -> None:
+    """Label runs interactively, blind to the judge's verdict."""
+    import random
+
+    from agenteval.evals.calibrate import evaluator_info, parse_label, scale_of
+    from agenteval.store.evals import LabelRecord, open_eval_repository
+
+    result, rubric = _experiment_and_rubric(experiment, rubric)
+    who = _labeler(labeler)
+    repo = open_eval_repository()
+    scale = scale_of(result, rubric)
+    done = {
+        lb.run_id
+        for lb in repo.labels_for(result.experiment.experiment_id, rubric)
+        if lb.labeler == who
+    }
+    todo = [r for r in result.results if relabel or r.run_id not in done]
+    random.Random(0).shuffle(todo)  # spread labels across the suite if you stop early
+    info = evaluator_info(result, rubric) or {}
+    console.print(f"[bold]Labeling {rubric!r}[/] as [bold]{who}[/]: {len(todo)} run(s) to go")
+    if info.get("rubric"):
+        console.print(f"[grey62]rubric:[/] {info['rubric']}")
+    answer_help = (
+        f"{scale[0]}-{scale[1]}" if scale else "p(ass) / f(ail)"
+    ) + ", s(kip), q(uit); add a note after the label, e.g. 'f made up a refund policy'"
+    console.print(f"[grey62]answer: {answer_help}[/]\n")
+    saved = 0
+    for i, task_result in enumerate(todo, 1):
+        if limit is not None and saved >= limit:
+            break
+        tree = repo.runs.get_tree(task_result.run_id)
+        root = tree.roots[0].span if tree.roots else None
+        console.rule(f"[bold]{i}/{len(todo)}[/]  task {task_result.task_id}")
+        _show_field("input", root.input if root else None, max_chars)
+        expected = repo.task_expected(tree.run.task_id) if tree.run.task_id else None
+        if expected is not None:
+            _show_field("reference", expected, max_chars)
+        if task_result.error:
+            _show_field("agent error", task_result.error, max_chars)
+        _show_field("output", task_result.output, max_chars)
+        while True:
+            raw = typer.prompt("label", default="", show_default=False).strip()
+            if not raw:
+                continue
+            head, _, note = raw.partition(" ")
+            if head.lower() in {"q", "quit"}:
+                console.print(f"saved {saved} label(s)")
+                return
+            if head.lower() in {"s", "skip"}:
+                break
+            try:
+                passed, score = parse_label(head, scale)
+            except ValueError as exc:
+                console.print(f"[red]{exc}[/]")
+                continue
+            repo.save_label(
+                LabelRecord(
+                    run_id=task_result.run_id,
+                    rubric=rubric,
+                    labeler=who,
+                    passed=passed,
+                    score=score,
+                    note=note.strip() or None,
+                )
+            )
+            saved += 1
+            break
+    console.print(
+        f"\nsaved {saved} label(s). "
+        f"Next: [bold]agenteval calibrate {experiment} --rubric {rubric}[/]"
+    )
+
+
+def _show_field(label: str, value: object, max_chars: int) -> None:
+    text = (
+        value
+        if isinstance(value, str)
+        else json.dumps(value, ensure_ascii=False, indent=2, default=str)
+    )
+    if len(text) > max_chars:
+        text = text[:max_chars] + f"\n... ({len(text) - max_chars} more characters)"
+    console.print(f"[bold grey62]{label}[/]")
+    console.print(text, markup=False, highlight=False)
+
+
+@labels_app.command("export")
+def labels_export(
+    experiment: Annotated[str, typer.Argument(help="Experiment id, prefix, name, or 'latest'.")],
+    output: Annotated[Path, typer.Option("--output", "-o", help="CSV file to write.")],
+    rubric: RubricOpt = None,
+) -> None:
+    """Write a CSV of runs to label in a spreadsheet; fill the 'label' column, then import it."""
+    import csv
+
+    from agenteval.store.evals import open_eval_repository
+
+    result, rubric = _experiment_and_rubric(experiment, rubric)
+    repo = open_eval_repository()
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with output.open("w", newline="", encoding="utf-8") as fh:
+        writer = csv.writer(fh)
+        writer.writerow(
+            ["run_id", "task_id", "repeat", "input", "reference", "output", "label", "note"]
+        )
+        for task_result in result.results:
+            tree = repo.runs.get_tree(task_result.run_id)
+            root = tree.roots[0].span if tree.roots else None
+            expected = repo.task_expected(tree.run.task_id) if tree.run.task_id else None
+            writer.writerow(
+                [
+                    str(task_result.run_id),
+                    task_result.task_id,
+                    task_result.repeat,
+                    _cell(root.input if root else None),
+                    _cell(expected),
+                    _cell(
+                        task_result.output
+                        if task_result.error is None
+                        else f"ERROR: {task_result.error}"
+                    ),
+                    "",
+                    "",
+                ]
+            )
+    console.print(
+        f"wrote {len(result.results)} row(s) to {output}. Fill in 'label' "
+        f"(pass/fail or a scale value), then: agenteval labels import {output} --rubric {rubric}"
+    )
+
+
+def _cell(value: object) -> str:
+    if value is None:
+        return ""
+    return value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, default=str)
+
+
+@labels_app.command("import")
+def labels_import(
+    path: Annotated[
+        Path, typer.Argument(help="CSV with run_id and label columns (note optional).")
+    ],
+    rubric: Annotated[
+        str, typer.Option("--rubric", "-r", help="The evaluator these labels calibrate.")
+    ],
+    labeler: LabelerOpt = None,
+) -> None:
+    """Import labels from a CSV (e.g. one made by `labels export`); blank labels are skipped."""
+    import csv
+    from uuid import UUID
+
+    from agenteval.evals.calibrate import parse_label, scale_of
+    from agenteval.store.evals import LabelRecord, open_eval_repository
+
+    if not path.is_file():
+        _fail(f"file not found: {path}", code=2)
+    repo = open_eval_repository()
+    who = _labeler(labeler)
+    scales: dict[object, tuple[int, int] | None] = {}
+    saved = 0
+    problems: list[str] = []
+    with path.open(newline="", encoding="utf-8-sig") as fh:
+        reader = csv.DictReader(fh)
+        if not reader.fieldnames or not {"run_id", "label"} <= set(reader.fieldnames):
+            _fail("the CSV needs 'run_id' and 'label' columns", code=2)
+        for lineno, row in enumerate(reader, 2):
+            text = (row.get("label") or "").strip()
+            if not text:
+                continue
+            try:
+                run_id = UUID(row["run_id"].strip())
+                exp_id = repo.experiment_of_run(run_id)
+                if exp_id is None:
+                    raise ValueError(f"run {run_id} is not part of an experiment")
+                if exp_id not in scales:
+                    scales[exp_id] = scale_of(repo.get_experiment(exp_id), rubric)
+                passed, score = parse_label(text, scales[exp_id])
+                repo.save_label(
+                    LabelRecord(
+                        run_id=run_id,
+                        rubric=rubric,
+                        labeler=(row.get("labeler") or "").strip() or who,
+                        passed=passed,
+                        score=score,
+                        note=(row.get("note") or "").strip() or None,
+                    )
+                )
+                saved += 1
+            except (ValueError, RunNotFoundError) as exc:
+                problems.append(f"line {lineno}: {exc}")
+    console.print(f"imported {saved} label(s)")
+    for problem in problems[:20]:
+        err_console.print(f"[yellow]skipped[/] {problem}")
+    if problems:
+        raise typer.Exit(1)
+
+
+@app.command()
+def calibrate(
+    experiment: Annotated[
+        str, typer.Argument(help="Experiment id, prefix, name, or 'latest'.")
+    ] = "latest",
+    rubric: RubricOpt = None,
+    min_kappa: Annotated[
+        float | None, typer.Option(help="Exit 1 if Cohen's kappa is below this (e.g. 0.6).")
+    ] = None,
+    max_disagreements: Annotated[int, typer.Option(help="Disagreements to list.")] = 15,
+    as_json: Annotated[bool, typer.Option("--json", help="Print as JSON.")] = False,
+) -> None:
+    """Measure how well an evaluator (e.g. an LLM judge) agrees with human labels."""
+    from agenteval.evals.calibrate import calibrate as run_calibration
+    from agenteval.store.evals import open_eval_repository
+
+    result, rubric = _experiment_and_rubric(experiment, rubric)
+    labels = open_eval_repository().labels_for(result.experiment.experiment_id, rubric)
+    if not labels:
+        _fail(
+            f"no human labels for {rubric!r} yet: run `agenteval labels add {experiment} "
+            f"--rubric {rubric}` or `agenteval labels export`",
+        )
+    cal = run_calibration(result, labels, rubric)
+    if as_json:
+        console.print_json(
+            data={
+                "rubric": cal.rubric,
+                "scale": cal.scale,
+                "n": cal.n,
+                "agreement": cal.agreement,
+                "kappa": cal.kappa,
+                "kappa_ci": cal.kappa_ci,
+                "weighted": cal.weighted,
+                "interpretation": cal.interpretation,
+                "human_kappa": cal.human_kappa,
+                "labelers": cal.labelers,
+                "confusion": [
+                    {"human": h, "judge": j, "count": n} for (h, j), n in cal.confusion.items()
+                ],
+                "disagreements": [
+                    {
+                        "task_id": d.task_id,
+                        "run_id": str(d.run_id),
+                        "labeler": d.labeler,
+                        "human": d.human,
+                        "judge": d.judge,
+                        "judge_reason": d.judge_reason,
+                        "note": d.note,
+                    }
+                    for d in cal.disagreements
+                ],
+                "warnings": cal.warnings,
+            }
+        )
+    else:
+        console.print(render_calibration(cal, max_disagreements=max_disagreements))
+    if min_kappa is not None and (cal.kappa is None or cal.kappa < min_kappa):
+        err_console.print(
+            f"[bold red]judge not trustworthy enough:[/] kappa "
+            f"{'undefined' if cal.kappa is None else f'{cal.kappa:.3f}'} < {min_kappa}"
+        )
+        raise typer.Exit(1)

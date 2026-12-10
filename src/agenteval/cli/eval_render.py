@@ -103,6 +103,8 @@ def _header(exp: ExperimentRecord, result: ExperimentResult) -> Panel:
         )
     if summary.total_cost_usd is not None:
         grid.add_row("cost", format_cost(summary.total_cost_usd))
+    if summary.judge_cost_usd is not None:
+        grid.add_row("judge cost", format_cost(summary.judge_cost_usd))
     if exp.git_sha:
         dirty = " (dirty)" if exp.config.get("git_dirty") else ""
         grid.add_row("git", exp.git_sha[:12] + dirty)
