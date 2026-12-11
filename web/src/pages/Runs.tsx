@@ -1,6 +1,6 @@
 import { Link, useNavigate } from "react-router-dom";
 import { api } from "../api";
-import { ErrorView, Loading, StatusBadge } from "../components/common";
+import { EmptyState, ErrorView, Loading, PageHeader, StatusBadge } from "../components/common";
 import { int, ms, shortId, usd, when } from "../format";
 import { useAsync } from "../hooks";
 
@@ -11,14 +11,17 @@ export function Runs() {
   if (loading || !data) return <Loading />;
   return (
     <>
-      <div className="page-head">
-        <h1>Runs</h1>
-        <span className="sub">every traced run, newest first</span>
-      </div>
+      <PageHeader
+        title="Traces"
+        description="Every traced run, newest first. Open one for its timeline of LLM calls, tool calls and steps."
+      />
       {!data.length ? (
-        <div className="card empty">No runs recorded yet.</div>
+        <EmptyState title="No traces yet">
+          Runs are recorded by <code>agenteval run</code>, or by any <code>with agenteval.run():</code> block in your code.
+        </EmptyState>
       ) : (
-        <div className="card" style={{ padding: 0, overflowX: "auto" }}>
+        <div className="card flush">
+          <div className="table-wrap">
           <table>
             <thead>
               <tr>
@@ -61,6 +64,7 @@ export function Runs() {
               ))}
             </tbody>
           </table>
+          </div>
         </div>
       )}
     </>

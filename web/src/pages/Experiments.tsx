@@ -1,7 +1,8 @@
 import { useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { api } from "../api";
-import { ErrorView, Loading } from "../components/common";
+import { EmptyState, ErrorView, Loading, PageHeader } from "../components/common";
+import { Icon } from "../components/Icon";
 import { RateBar } from "../components/RateBar";
 import { ms, shortId, usd, when } from "../format";
 import { useAsync } from "../hooks";
@@ -30,27 +31,36 @@ export function Experiments() {
 
   return (
     <>
-      <div className="page-head">
-        <h1>Experiments</h1>
-        <span className="sub">{data?.length ?? 0} most recent</span>
-        <span className="spacer" />
-        <input
-          type="search"
-          placeholder="Filter by name"
-          value={filter}
-          onChange={(e) => setFilter(e.target.value)}
-          aria-label="Filter experiments by name"
-        />
-        <button className="primary" disabled={picked.length !== 2} onClick={compare}>
-          Compare {picked.length}/2
-        </button>
-      </div>
+      <PageHeader
+        title="Experiments"
+        description="Every run of every eval: one row per experiment. Tick two to compare them task by task."
+        actions={
+          <button className="primary" disabled={picked.length !== 2} onClick={compare}>
+            <Icon name="compare" size={14} /> Compare {picked.length}/2
+          </button>
+        }
+      />
       {!data?.length ? (
-        <div className="card empty">
-          No experiments yet. Run <code>agenteval init</code> then <code>agenteval run evals/</code>, and refresh.
-        </div>
+        <EmptyState title="No experiments yet" action={<Link to="/datasets/new" className="button primary">Import a dataset</Link>}>
+          Run <code>agenteval init</code> then <code>agenteval run evals</code>, and refresh. Or start by importing your
+          test cases.
+        </EmptyState>
       ) : (
-        <div className="card" style={{ padding: 0, overflowX: "auto" }}>
+        <div className="card flush">
+          <div className="toolbar">
+            <div className="search">
+              <Icon name="search" size={14} />
+              <input
+                type="search"
+                placeholder="Filter by name"
+                value={filter}
+                onChange={(e) => setFilter(e.target.value)}
+                aria-label="Filter experiments by name"
+              />
+            </div>
+            <span className="muted small">{data.length} most recent</span>
+          </div>
+          <div className="table-wrap">
           <table>
             <thead>
               <tr>
@@ -60,7 +70,7 @@ export function Experiments() {
                 <th className="num">runs</th>
                 <th className="num">p50 latency</th>
                 <th className="num">cost</th>
-                <th>suite</th>
+                <th>dataset</th>
                 <th>git</th>
                 <th>created</th>
               </tr>
@@ -97,8 +107,14 @@ export function Experiments() {
                   <td className="num">{ms(e.summary.latency_p50_ms)}</td>
                   <td className="num">{usd(e.summary.total_cost_usd)}</td>
                   <td className="muted small">
-                    {e.suite_name}
-                    {e.suite_version ? `@${e.suite_version.slice(0, 10)}` : ""}
+                    {e.suite_name ? (
+                      <Link to={`/datasets/${encodeURIComponent(e.suite_name)}?version=${encodeURIComponent(e.suite_version ?? "")}`}>
+                        {e.suite_name}
+                      </Link>
+                    ) : (
+                      "–"
+                    )}
+                    {e.suite_version ? <span className="mono"> @{e.suite_version.slice(0, 8)}</span> : ""}
                   </td>
                   <td className="mono small muted">
                     {e.git_sha ? e.git_sha.slice(0, 7) : "–"}
@@ -109,6 +125,7 @@ export function Experiments() {
               ))}
             </tbody>
           </table>
+          </div>
           {!rows.length && <div className="empty">No experiment matches “{filter}”.</div>}
         </div>
       )}

@@ -104,7 +104,7 @@ def evaluate(
         raise ValueError("repeats must be >= 1")
     if concurrency < 1:
         raise ValueError("concurrency must be >= 1")
-    suite = load_suite(data, name=name)
+    suite = load_suite(data, name=name, settings=settings)
     if limit is not None or task_ids is not None:
         suite = suite.subset(limit=limit, ids=task_ids)
     if not suite.tasks:

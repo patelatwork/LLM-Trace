@@ -86,6 +86,28 @@ return a `bool`, a number (pass at `threshold=`), a `(verdict, reason)` tuple, o
 `Score`. An evaluator that raises is recorded as errored; it does not stop the run.
 Bump `version=` when you change an evaluator's logic so old and new scores stay apart.
 
+### Datasets you import once
+
+Instead of a file path, `data=` can name a dataset stored in the database:
+
+```bash
+agenteval datasets import tickets.csv --input-key question --expected-key category
+# ...or drag the file into the web UI: Datasets > Import dataset
+```
+
+```python
+support = agenteval.Eval(name="support", data="dataset:tickets", agent=answer, evaluators=[...])
+```
+
+`dataset:tickets` loads the newest version; `dataset:tickets@<version>` pins one.
+Importing changed data adds a new version and keeps the old ones, so earlier experiments
+still point at exactly what they ran on. Importing identical data changes nothing. The UI
+previews the file before importing, lets you pick the input, expected and id columns, and
+shows each dataset's items, versions and the experiments that used it. `agenteval
+datasets list` and `agenteval datasets export NAME[@VERSION] -o file.jsonl` cover the
+same from the command line. Datasets that evals load from files show up there too, after
+their first run.
+
 From Python, `support.run(limit=10)` or `agenteval.evaluate(...)` returns an
 `ExperimentResult` (`.summary`, `.results`, `.failures()`); pass `store=False` to skip the
 database.
@@ -226,6 +248,11 @@ agenteval ui            # opens http://localhost:8765
 
 A browser view of the same database the CLI uses:
 
+- **Overview:** each eval's latest pass rate, its change since the previous run, and a
+  trend line, plus the most recent experiments.
+- **Datasets:** import test cases from a `.jsonl`, `.json` or `.csv` file (drag and drop
+  or paste), map the columns, preview, and import. Browse and search each dataset's items,
+  switch versions, export JSONL, and copy the snippet that runs an eval on it.
 - **Experiments:** pass rates with confidence intervals, per-evaluator results, and
   every task's output and failure reason. Filter to failures. Tick two experiments to
   compare them.
@@ -415,7 +442,8 @@ with agenteval.run():
 | `agenteval labels add [EXP]` | Label runs by hand, blind to the judge (`--rubric`, `--labeler`, `--limit`, `--relabel`); `labels export -o FILE.csv` / `labels import FILE.csv` for spreadsheets |
 | `agenteval calibrate [EXP]` | Agreement between an LLM judge and human labels: Cohen's kappa with CI, confusion matrix, disagreements; `--min-kappa`, `--json` |
 | `agenteval mutate TARGET` | Mutation-test the suite: detection rate, false-positive rate, gaps (`-m PATTERN`, `--null-runs`, `-b EXP`, `--live`, `--min-detection`, `--list`, `--json`, `--markdown`) |
-| `agenteval ui` | Web UI for experiments, comparisons, traces, labeling and calibration (`--port`, `--host`, `--no-open`; needs `agenteval[ui]`) |
+| `agenteval datasets import FILE` | Store a dataset (`--name`, `--version`, `--input-key`, `--expected-key`, `--id-key`); use it with `data="dataset:NAME"`. Also `datasets list`, `datasets export NAME[@VERSION] [-o FILE]` |
+| `agenteval ui` | Web UI for datasets, experiments, comparisons, traces, labeling and calibration (`--port`, `--host`, `--no-open`; needs `agenteval[ui]`) |
 | `agenteval experiments` | Recent experiments with their pass rates |
 | `agenteval report [EXP] [--json]` | Summary and failures of an experiment (id, id prefix, name or `latest`); `--json` output works as a baseline file |
 | `agenteval runs` | Recent individual runs |

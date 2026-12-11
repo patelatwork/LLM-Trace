@@ -68,3 +68,76 @@ export function Warnings({ items }: { items: string[] }) {
     </>
   );
 }
+
+export function PageHeader({
+  title,
+  description,
+  crumbs,
+  actions,
+  meta,
+}: {
+  title: ReactNode;
+  description?: ReactNode;
+  crumbs?: ReactNode;
+  actions?: ReactNode;
+  meta?: ReactNode;
+}) {
+  return (
+    <header className="page-header">
+      {crumbs && <div className="crumbs">{crumbs}</div>}
+      <div className="page-header-row">
+        <div className="page-title">
+          <h1>{title}</h1>
+          {meta}
+        </div>
+        {actions && <div className="page-actions">{actions}</div>}
+      </div>
+      {description && <p className="page-description">{description}</p>}
+    </header>
+  );
+}
+
+export function EmptyState({
+  title,
+  children,
+  action,
+}: {
+  title: string;
+  children?: ReactNode;
+  action?: ReactNode;
+}) {
+  return (
+    <div className="empty-state">
+      <div className="empty-title">{title}</div>
+      {children && <div className="muted">{children}</div>}
+      {action && <div style={{ marginTop: 14 }}>{action}</div>}
+    </div>
+  );
+}
+
+export function Tabs<T extends string>({
+  tabs,
+  value,
+  onChange,
+}: {
+  tabs: { id: T; label: string; count?: number }[];
+  value: T;
+  onChange: (id: T) => void;
+}) {
+  return (
+    <div className="tabs" role="tablist">
+      {tabs.map((t) => (
+        <button
+          key={t.id}
+          role="tab"
+          aria-selected={t.id === value}
+          className={t.id === value ? "tab on" : "tab"}
+          onClick={() => onChange(t.id)}
+        >
+          {t.label}
+          {t.count != null && <span className="tab-count">{t.count}</span>}
+        </button>
+      ))}
+    </div>
+  );
+}

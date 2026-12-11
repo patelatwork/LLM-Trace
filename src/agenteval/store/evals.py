@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 
 from agenteval._ids import uuid7
 from agenteval.evals.results import (
@@ -17,6 +18,7 @@ from agenteval.evals.results import (
     ScoreRecord,
     TaskResult,
 )
+from agenteval.evals.suite import SuiteFormatError
 from agenteval.store.models import Experiment, HumanLabel, Run, Score, Suite, Task
 from agenteval.store.repositories import (
     LATEST,
@@ -30,6 +32,7 @@ from agenteval.tracing.schema import RunStatus
 if TYPE_CHECKING:
     from agenteval.config import Settings
     from agenteval.evals.suite import Suite as SuiteData
+    from agenteval.evals.suite import Task as SuiteTask
     from agenteval.tracing.schema import RunRecord, SpanRecord
 
 ERRORED_KEY = "$errored"
@@ -37,6 +40,38 @@ ERRORED_KEY = "$errored"
 
 class SuiteVersionConflictError(ValueError):
     pass
+
+
+class DatasetNotFoundError(SuiteFormatError):
+    pass
+
+
+class DatasetInUseError(ValueError):
+    pass
+
+
+@dataclass(frozen=True)
+class DatasetRecord:
+    """One stored version of a dataset (a suite), with how much it has been used."""
+
+    suite_id: UUID
+    name: str
+    version: str
+    suite_hash: str
+    description: str | None
+    created_at: datetime
+    n_tasks: int
+    n_experiments: int
+    last_used_at: datetime | None
+
+
+@dataclass(frozen=True)
+class StoreCounts:
+    experiments: int
+    runs: int
+    datasets: int
+    tasks: int
+    cost_usd: float
 
 
 @dataclass(frozen=True)
@@ -93,8 +128,9 @@ class EvalRepository:
                     input_json=task.input,
                     expected_json=task.expected,
                     metadata_json=task.metadata or None,
+                    position=position,
                 )
-                for task in suite.tasks
+                for position, task in enumerate(suite.tasks)
             )
         return suite_id
 
@@ -294,6 +330,161 @@ class EvalRepository:
             )
         return ExperimentResult(experiment=record, results=results)
 
+    # -- datasets ----------------------------------------------------------------------
+
+    def list_datasets(self, name: str | None = None) -> list[DatasetRecord]:
+        """Every stored dataset version (newest first), or only the versions of ``name``."""
+        task_counts = (
+            select(Task.suite_id, func.count().label("n")).group_by(Task.suite_id).subquery()
+        )
+        usage = (
+            select(
+                Experiment.suite_id,
+                func.count().label("n"),
+                func.max(Experiment.created_at).label("last"),
+            )
+            .group_by(Experiment.suite_id)
+            .subquery()
+        )
+        query = (
+            select(Suite, task_counts.c.n, usage.c.n, usage.c.last)
+            .outerjoin(task_counts, task_counts.c.suite_id == Suite.id)
+            .outerjoin(usage, usage.c.suite_id == Suite.id)
+            .order_by(Suite.created_at.desc())
+        )
+        if name is not None:
+            query = query.where(Suite.name == name)
+        with self._sessions() as session:
+            rows: Sequence[tuple[Suite, int | None, int | None, datetime | None]] = [
+                tuple(row)  # type: ignore[misc]
+                for row in session.execute(query).all()
+            ]
+        return [
+            DatasetRecord(
+                suite_id=suite.id,
+                name=suite.name,
+                version=suite.version,
+                suite_hash=suite.suite_hash,
+                description=suite.description,
+                created_at=_utc(suite.created_at),
+                n_tasks=int(n_tasks or 0),
+                n_experiments=int(n_exp or 0),
+                last_used_at=_utc(last) if last is not None else None,
+            )
+            for suite, n_tasks, n_exp, last in rows
+        ]
+
+    def get_dataset(self, name: str, version: str | None = None) -> DatasetRecord:
+        """A dataset's newest version, or the one called ``version``."""
+        versions = self.list_datasets(name)
+        if version is not None:
+            versions = [v for v in versions if v.version == version]
+        if not versions:
+            what = f"{name!r} version {version!r}" if version else repr(name)
+            raise DatasetNotFoundError(f"no dataset {what}")
+        return versions[0]
+
+    def dataset_tasks(
+        self,
+        suite_id: UUID,
+        *,
+        offset: int = 0,
+        limit: int | None = None,
+        search: str | None = None,
+    ) -> tuple[int, list[SuiteTask]]:
+        """A page of a stored dataset's tasks in their original order, and how many match."""
+        from agenteval.evals.suite import Task as SuiteTask
+
+        order = (Task.position.is_(None), Task.position, Task.external_id)
+        with self._sessions() as session:
+            base = select(Task).where(Task.suite_id == suite_id)
+            if search:
+                needle = search.lower()
+                rows = [
+                    t for t in session.scalars(base.order_by(*order)) if needle in _task_text(t)
+                ]
+                total = len(rows)
+                rows = rows[offset : None if limit is None else offset + limit]
+            else:
+                total = int(
+                    session.scalar(
+                        select(func.count()).select_from(Task).where(Task.suite_id == suite_id)
+                    )
+                    or 0
+                )
+                page = base.order_by(*order).offset(offset)
+                if limit is not None:
+                    page = page.limit(limit)
+                rows = list(session.scalars(page))
+        return total, [
+            SuiteTask(
+                id=t.external_id,
+                input=t.input_json,
+                expected=t.expected_json,
+                metadata=t.metadata_json or {},
+            )
+            for t in rows
+        ]
+
+    def load_dataset(self, name: str, version: str | None = None) -> SuiteData:
+        """A stored dataset as a :class:`~agenteval.evals.suite.Suite`, ready to run."""
+        from agenteval.evals.suite import Suite as SuiteData
+
+        record = self.get_dataset(name, version)
+        _, tasks = self.dataset_tasks(record.suite_id)
+        return SuiteData(
+            name=record.name,
+            version=record.version,
+            description=record.description,
+            tasks=tasks,
+        )
+
+    def delete_dataset(self, suite_id: UUID) -> None:
+        """Delete one dataset version. Refused while experiments refer to it."""
+        with self._sessions.begin() as session:
+            suite = session.get(Suite, suite_id)
+            if suite is None:
+                raise DatasetNotFoundError(f"no dataset version {suite_id}")
+            used = session.scalar(
+                select(func.count()).select_from(Experiment).where(Experiment.suite_id == suite_id)
+            )
+            if used:
+                raise DatasetInUseError(
+                    f"dataset {suite.name!r} version {suite.version!r} is used by {used} "
+                    "experiment(s); it can't be deleted while they exist"
+                )
+            session.execute(delete(Task).where(Task.suite_id == suite_id))
+            session.delete(suite)
+
+    def experiments_on(self, suite_ids: Sequence[UUID]) -> list[ExperimentRecord]:
+        """Experiments that ran on any of these dataset versions, newest first."""
+        if not suite_ids:
+            return []
+        with self._sessions() as session:
+            rows = session.execute(
+                select(Experiment, Suite)
+                .join(Suite, Experiment.suite_id == Suite.id)
+                .where(Experiment.suite_id.in_(list(suite_ids)))
+                .order_by(Experiment.created_at.desc())
+            ).all()
+            return [_experiment_record(e, s) for e, s in rows]
+
+    def counts(self) -> StoreCounts:
+        with self._sessions() as session:
+
+            def count(model: Any) -> int:
+                return int(session.scalar(select(func.count()).select_from(model)) or 0)
+
+            datasets = session.scalar(select(func.count(func.distinct(Suite.name)))) or 0
+            cost = session.scalar(select(func.sum(Run.cost_usd))) or 0.0
+            return StoreCounts(
+                experiments=count(Experiment),
+                runs=count(Run),
+                datasets=int(datasets),
+                tasks=count(Task),
+                cost_usd=float(cost),
+            )
+
 
 def _score_row(run_id: UUID, score: ScoreRecord) -> Score:
     details: dict[str, Any] = dict(score.details)
@@ -340,6 +531,18 @@ def _experiment_record(row: Experiment, suite: Suite | None) -> ExperimentRecord
         git_sha=row.git_sha,
         config=row.config_json or {},
     )
+
+
+def _utc(value: datetime) -> datetime:
+    return value.replace(tzinfo=UTC) if value.tzinfo is None else value
+
+
+def _task_text(task: Task) -> str:
+    return json.dumps(
+        [task.external_id, task.input_json, task.expected_json, task.metadata_json],
+        ensure_ascii=False,
+        default=str,
+    ).lower()
 
 
 def open_eval_repository(settings: Settings | None = None) -> EvalRepository:

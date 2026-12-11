@@ -221,6 +221,66 @@ export interface Calibration {
   warnings: string[];
 }
 
+export interface Overview {
+  experiments: number;
+  runs: number;
+  datasets: number;
+  tasks: number;
+  cost_usd: number;
+}
+
+export interface DatasetVersion {
+  name: string;
+  version: string;
+  suite_id: string;
+  suite_hash: string;
+  description: string | null;
+  created_at: string;
+  n_tasks: number;
+  n_experiments: number;
+  last_used_at: string | null;
+}
+
+export interface DatasetSummary extends DatasetVersion {
+  n_versions: number;
+}
+
+export interface DatasetDetail extends DatasetVersion {
+  versions: DatasetVersion[];
+  experiments: ExperimentHead[];
+}
+
+export interface DatasetTask {
+  id: string;
+  input: Json;
+  expected?: Json;
+  metadata?: { [key: string]: Json };
+}
+
+export interface DatasetUpload {
+  content: string;
+  filename: string;
+  format?: "jsonl" | "json" | "csv";
+  name?: string;
+  version?: string;
+  description?: string;
+  input_key?: string;
+  expected_key?: string;
+  id_key?: string;
+}
+
+export interface DatasetPreview {
+  name: string;
+  format: "jsonl" | "json" | "csv";
+  columns: string[];
+  n_tasks: number;
+  suite_hash: string;
+  version: string;
+  dataset_exists: boolean;
+  identical_version: string | null;
+  tasks: DatasetTask[];
+}
+
 export class ApiError extends Error {
   constructor(
     readonly status: number,
@@ -265,4 +325,22 @@ export const api = {
     request<{ ok: boolean; label: string }>(`/api/labels`, { method: "POST", body: JSON.stringify(body) }),
   calibration: (ref: string, rubric: string) =>
     request<Calibration>(`/api/experiments/${q(ref)}/calibration?rubric=${q(rubric)}`),
+  health: () => request<{ ok: boolean; version: string }>(`/api/health`),
+  overview: () => request<Overview>(`/api/overview`),
+  datasets: () => request<DatasetSummary[]>(`/api/datasets`),
+  dataset: (name: string, version?: string | null) =>
+    request<DatasetDetail>(`/api/datasets/${q(name)}${version ? `?version=${q(version)}` : ""}`),
+  datasetTasks: (name: string, version: string, offset: number, limit: number, search: string) =>
+    request<{ total: number; offset: number; tasks: DatasetTask[] }>(
+      `/api/datasets/${q(name)}/tasks?version=${q(version)}&offset=${offset}&limit=${limit}${search ? `&q=${q(search)}` : ""}`,
+    ),
+  previewDataset: (body: DatasetUpload) =>
+    request<DatasetPreview>(`/api/datasets/preview`, { method: "POST", body: JSON.stringify(body) }),
+  importDataset: (body: DatasetUpload) =>
+    request<DatasetVersion & { created: boolean }>(`/api/datasets`, { method: "POST", body: JSON.stringify(body) }),
+  deleteDatasetVersion: (name: string, version: string) =>
+    request<{ ok: boolean; remaining_versions: number }>(`/api/datasets/${q(name)}/versions/${q(version)}`, {
+      method: "DELETE",
+    }),
+  exportUrl: (name: string, version: string) => `/api/datasets/${q(name)}/export?version=${q(version)}`,
 };

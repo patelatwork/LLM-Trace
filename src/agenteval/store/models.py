@@ -67,6 +67,8 @@ class Task(Base):
     input_json: Mapped[Any] = mapped_column(Json)
     expected_json: Mapped[Any] = mapped_column(Json, nullable=True)
     metadata_json: Mapped[dict[str, Any] | None] = mapped_column(Json)
+    # Order in the source data (null for tasks stored before agenteval recorded it).
+    position: Mapped[int | None] = mapped_column(Integer)
 
     __table_args__ = (UniqueConstraint("suite_id", "external_id"),)
 

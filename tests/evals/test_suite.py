@@ -96,3 +96,17 @@ def test_subset():
     assert [t.id for t in suite.subset(ids=["3", "1"]).tasks] == ["1", "3"]
     assert suite.subset(limit=2).version is None  # a subset is not the named version
     assert suite.subset() is suite
+
+
+def test_parse_records_formats_and_json_object_name(tmp_path):
+    from agenteval.evals.suite import format_of, parse_records
+
+    assert parse_records('{"input": 1}\n\n{"input": 2}\n', "jsonl") == [{"input": 1}, {"input": 2}]
+    assert parse_records("\ufeffa,b\n1,2\n", "csv") == [{"a": "1", "b": "2"}]
+    assert format_of("Data.JSONL") == "jsonl"
+    with pytest.raises(SuiteFormatError, match="unsupported"):
+        format_of("data.txt")
+    path = tmp_path / "file.json"
+    path.write_text(json.dumps({"name": "named", "tasks": [{"input": "x"}]}))
+    assert Suite.from_file(path).name == "named"
+    assert Suite.from_file(path, name="override").name == "override"

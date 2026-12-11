@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
 from fastapi import FastAPI, HTTPException, Query
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
@@ -26,10 +26,13 @@ if TYPE_CHECKING:
     from agenteval.evals.calibrate import Calibration
     from agenteval.evals.compare import Comparison, GateResult
     from agenteval.evals.results import ExperimentResult
-    from agenteval.store.evals import EvalRepository
+    from agenteval.evals.suite import Suite, Task
+    from agenteval.store.evals import DatasetRecord, EvalRepository
 
 STATIC_DIR = Path(__file__).parent / "static"
 LOCAL_HOSTS = ["localhost", "127.0.0.1", "[::1]", "testserver"]
+MAX_DATASET_CHARS = 64 * 1024 * 1024
+PREVIEW_TASKS = 50
 
 
 class LabelIn(BaseModel):
@@ -38,6 +41,20 @@ class LabelIn(BaseModel):
     labeler: str = Field(min_length=1, max_length=100)
     label: str = Field(min_length=1, max_length=20)  # pass/fail or a scale value
     note: str | None = Field(default=None, max_length=5000)
+
+
+class DatasetIn(BaseModel):
+    """A dataset file's text, sent by the import page (the browser reads the file)."""
+
+    content: str = Field(max_length=MAX_DATASET_CHARS)
+    filename: str = Field(default="data.jsonl", max_length=300)
+    format: str | None = Field(default=None, pattern="^(jsonl|json|csv)$")
+    name: str | None = Field(default=None, max_length=200)
+    version: str | None = Field(default=None, max_length=64)
+    description: str | None = Field(default=None, max_length=5000)
+    input_key: str | None = Field(default=None, max_length=200)
+    expected_key: str | None = Field(default=None, max_length=200)
+    id_key: str | None = Field(default=None, max_length=200)
 
 
 def create_app(
@@ -225,6 +242,122 @@ def create_app(
             "experiment_name": result.experiment.name,
         }
 
+    @app.get("/api/overview")
+    def overview() -> dict[str, Any]:
+        counts = repo().counts()
+        return {
+            "experiments": counts.experiments,
+            "runs": counts.runs,
+            "datasets": counts.datasets,
+            "tasks": counts.tasks,
+            "cost_usd": counts.cost_usd,
+        }
+
+    # -- datasets ----------------------------------------------------------------------
+
+    @app.get("/api/datasets")
+    def datasets() -> list[dict[str, Any]]:
+        latest: dict[str, dict[str, Any]] = {}
+        for record in repo().list_datasets():  # newest first
+            entry = latest.get(record.name)
+            if entry is None:
+                latest[record.name] = entry = {**_dataset(record), "n_versions": 0}
+                entry["n_experiments"] = 0
+            entry["n_versions"] += 1
+            entry["n_experiments"] += record.n_experiments
+            used = record.last_used_at.isoformat() if record.last_used_at else None
+            if used and (entry["last_used_at"] is None or used > entry["last_used_at"]):
+                entry["last_used_at"] = used
+        return list(latest.values())
+
+    @app.post("/api/datasets/preview")
+    def preview_dataset(body: DatasetIn) -> dict[str, Any]:
+        suite, columns, fmt = _parse_dataset(body)
+        r = repo()
+        existing = None
+        same = [d for d in r.list_datasets(suite.name) if d.suite_hash == suite.suite_hash]
+        if same:
+            existing = same[0].version
+        return {
+            "name": suite.name,
+            "format": fmt,
+            "columns": columns,
+            "n_tasks": len(suite.tasks),
+            "suite_hash": suite.suite_hash,
+            "version": suite.resolved_version,
+            "dataset_exists": bool(r.list_datasets(suite.name)),
+            "identical_version": existing,
+            "tasks": [_task(t) for t in suite.tasks[:PREVIEW_TASKS]],
+        }
+
+    @app.post("/api/datasets", status_code=201)
+    def import_dataset(body: DatasetIn) -> dict[str, Any]:
+        from agenteval.store.evals import SuiteVersionConflictError
+
+        suite, _, _ = _parse_dataset(body)
+        r = repo()
+        known = {d.suite_id for d in r.list_datasets(suite.name)}
+        try:
+            suite_id = r.ensure_suite(suite)
+        except SuiteVersionConflictError as exc:
+            raise HTTPException(409, str(exc)) from None
+        record = next(d for d in r.list_datasets(suite.name) if d.suite_id == suite_id)
+        return {**_dataset(record), "created": suite_id not in known}
+
+    @app.get("/api/datasets/{name}")
+    def dataset_detail(name: str, version: str | None = None) -> dict[str, Any]:
+        r = repo()
+        versions = r.list_datasets(name)
+        record = _pick_version(versions, name, version)
+        return {
+            **_dataset(record),
+            "versions": [_dataset(v) for v in versions],
+            "experiments": [
+                _experiment_head(r.get_experiment(e.experiment_id))
+                for e in r.experiments_on([v.suite_id for v in versions])[:50]
+            ],
+        }
+
+    @app.get("/api/datasets/{name}/tasks")
+    def dataset_tasks(
+        name: str,
+        version: str | None = None,
+        offset: int = Query(0, ge=0),
+        limit: int = Query(50, ge=1, le=500),
+        q: str | None = Query(None, max_length=500),
+    ) -> dict[str, Any]:
+        r = repo()
+        record = _pick_version(r.list_datasets(name), name, version)
+        total, tasks = r.dataset_tasks(record.suite_id, offset=offset, limit=limit, search=q)
+        return {"total": total, "offset": offset, "tasks": [_task(t) for t in tasks]}
+
+    @app.get("/api/datasets/{name}/export")
+    def export_dataset(name: str, version: str | None = None) -> Response:
+        import json
+
+        r = repo()
+        record = _pick_version(r.list_datasets(name), name, version)
+        _, tasks = r.dataset_tasks(record.suite_id)
+        lines = (json.dumps(_task(t), ensure_ascii=False) for t in tasks)
+        filename = f"{_safe_filename(record.name)}-{_safe_filename(record.version)}.jsonl"
+        return Response(
+            "".join(line + "\n" for line in lines),
+            media_type="application/x-ndjson",
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
+
+    @app.delete("/api/datasets/{name}/versions/{version}")
+    def delete_dataset(name: str, version: str) -> dict[str, Any]:
+        from agenteval.store.evals import DatasetInUseError
+
+        r = repo()
+        record = _pick_version(r.list_datasets(name), name, version)
+        try:
+            r.delete_dataset(record.suite_id)
+        except DatasetInUseError as exc:
+            raise HTTPException(409, str(exc)) from None
+        return {"ok": True, "remaining_versions": len(r.list_datasets(name))}
+
     @app.exception_handler(404)
     async def not_found(request: Any, exc: Any) -> Any:
         # Unknown non-API paths are client-side routes: serve the app.
@@ -333,6 +466,75 @@ def _calibration(cal: Calibration) -> dict[str, Any]:
         ],
         "warnings": cal.warnings,
     }
+
+
+def _parse_dataset(body: DatasetIn) -> tuple[Suite, list[str], str]:
+    """The suite a dataset upload describes, the columns its records have, its format."""
+    from pathlib import PurePath
+
+    from agenteval.evals.suite import Suite, SuiteFormatError, format_of, parse_records
+
+    try:
+        fmt = body.format or format_of(body.filename)
+        records = parse_records(body.content, fmt, source=body.filename)
+        rows = records.get("tasks", []) if isinstance(records, dict) else records
+        columns: list[str] = []
+        for row in rows if isinstance(rows, list) else []:
+            if isinstance(row, dict):
+                columns.extend(k for k in row if k not in columns)
+        name = (body.name or "").strip() or None
+        suite = Suite.from_parsed(
+            records,
+            name=name,
+            default_name=PurePath(body.filename).stem or "dataset",
+            version=(body.version or "").strip() or None,
+            description=(body.description or "").strip() or None,
+            input_key=body.input_key or None,
+            expected_key=body.expected_key or None,
+            id_key=body.id_key or None,
+        )
+    except SuiteFormatError as exc:
+        raise HTTPException(422, str(exc)) from None
+    if not suite.tasks:
+        raise HTTPException(422, "the file has no tasks")
+    if any(c in suite.name for c in "/@\\"):
+        raise HTTPException(422, "a dataset name can't contain '/', '\\' or '@'")
+    return suite, columns, fmt
+
+
+def _pick_version(versions: list[DatasetRecord], name: str, version: str | None) -> DatasetRecord:
+    picked = [v for v in versions if version is None or v.version == version]
+    if not picked:
+        what = f"{name!r} version {version!r}" if version else repr(name)
+        raise HTTPException(404, f"no dataset {what}")
+    return picked[0]
+
+
+def _dataset(record: DatasetRecord) -> dict[str, Any]:
+    return {
+        "name": record.name,
+        "version": record.version,
+        "suite_id": str(record.suite_id),
+        "suite_hash": record.suite_hash,
+        "description": record.description,
+        "created_at": record.created_at.isoformat(),
+        "n_tasks": record.n_tasks,
+        "n_experiments": record.n_experiments,
+        "last_used_at": record.last_used_at.isoformat() if record.last_used_at else None,
+    }
+
+
+def _task(task: Task) -> dict[str, Any]:
+    out: dict[str, Any] = {"id": task.id, "input": task.input}
+    if task.expected is not None:
+        out["expected"] = task.expected
+    if task.metadata:
+        out["metadata"] = task.metadata
+    return out
+
+
+def _safe_filename(text: str) -> str:
+    return "".join(c if c.isalnum() or c in "-_." else "_" for c in text)[:80] or "dataset"
 
 
 def _label_text(passed: bool | None, score: float | None) -> str | None:

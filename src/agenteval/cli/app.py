@@ -49,6 +49,11 @@ labels_app = typer.Typer(
     no_args_is_help=True,
 )
 app.add_typer(labels_app, name="labels")
+datasets_app = typer.Typer(
+    help="Stored eval datasets: import a file once, then use data='dataset:<name>' in an Eval.",
+    no_args_is_help=True,
+)
+app.add_typer(datasets_app, name="datasets")
 
 console = Console()
 err_console = Console(stderr=True)
@@ -413,6 +418,120 @@ def experiments(
         )
         return
     console.print(render_experiment_list([repo.get_experiment(r.experiment_id) for r in records]))
+
+
+@datasets_app.command("list")
+def datasets_list() -> None:
+    """List stored datasets (newest version of each)."""
+    from rich.table import Table
+
+    from agenteval.store.evals import open_eval_repository
+
+    records = open_eval_repository().list_datasets()
+    if not records:
+        console.print(
+            "No datasets yet. Import one with [bold]agenteval datasets import FILE[/] or in "
+            "[bold]agenteval ui[/]."
+        )
+        return
+    table = Table(box=None, header_style="bold")
+    for column in ("name", "version", "tasks", "versions", "experiments", "created"):
+        table.add_column(
+            column, justify="right" if column in ("tasks", "versions", "experiments") else "left"
+        )
+    seen: dict[str, int] = {}
+    for r in records:
+        seen[r.name] = seen.get(r.name, 0) + 1
+    shown: set[str] = set()
+    for r in records:
+        if r.name in shown:
+            continue
+        shown.add(r.name)
+        uses = sum(x.n_experiments for x in records if x.name == r.name)
+        table.add_row(
+            r.name,
+            r.version,
+            str(r.n_tasks),
+            str(seen[r.name]),
+            str(uses),
+            r.created_at.strftime("%Y-%m-%d %H:%M"),
+        )
+    console.print(table)
+
+
+@datasets_app.command("import")
+def datasets_import(
+    path: Annotated[Path, typer.Argument(help="A .jsonl, .json or .csv file of tasks.")],
+    name: Annotated[
+        str | None, typer.Option("--name", help="Dataset name (default: the file name).")
+    ] = None,
+    version: Annotated[
+        str | None, typer.Option(help="Version label (default: a hash of the content).")
+    ] = None,
+    input_key: Annotated[str | None, typer.Option(help="Column holding the input.")] = None,
+    expected_key: Annotated[
+        str | None, typer.Option(help="Column holding the expected output.")
+    ] = None,
+    id_key: Annotated[str | None, typer.Option(help="Column holding the task id.")] = None,
+) -> None:
+    """Store a dataset file in the database, as a new version if its content changed."""
+    from agenteval.evals.suite import Suite, SuiteFormatError
+    from agenteval.store.evals import SuiteVersionConflictError, open_eval_repository
+
+    try:
+        suite = Suite.from_file(
+            path,
+            name=name,
+            version=version,
+            input_key=input_key,
+            expected_key=expected_key,
+            id_key=id_key,
+        )
+    except SuiteFormatError as exc:
+        _fail(str(exc), code=2)
+    if any(c in suite.name for c in "/@\\"):
+        _fail("a dataset name can't contain '/', '\\' or '@' (use --name)", code=2)
+    repo = open_eval_repository()
+    known = {d.suite_id for d in repo.list_datasets(suite.name)}
+    try:
+        suite_id = repo.ensure_suite(suite)
+    except SuiteVersionConflictError as exc:
+        _fail(str(exc))
+    what = "already stored" if suite_id in known else "imported"
+    console.print(
+        f"{what} [bold]{suite.name}[/] version {suite.resolved_version} ({len(suite)} tasks)\n"
+        f'use it in an eval with [bold]data="dataset:{suite.name}"[/]'
+    )
+
+
+@datasets_app.command("export")
+def datasets_export(
+    name: Annotated[str, typer.Argument(help="Dataset name, optionally name@version.")],
+    output: Annotated[
+        Path | None, typer.Option("--output", "-o", help="Write here (default: stdout).")
+    ] = None,
+) -> None:
+    """Write a stored dataset as JSONL."""
+    from agenteval.evals.suite import SuiteFormatError, load_dataset
+
+    try:
+        suite = load_dataset(name)
+    except SuiteFormatError as exc:
+        _fail(str(exc))
+    lines = []
+    for task in suite.tasks:
+        record: dict[str, object] = {"id": task.id, "input": task.input}
+        if task.expected is not None:
+            record["expected"] = task.expected
+        if task.metadata:
+            record["metadata"] = task.metadata
+        lines.append(json.dumps(record, ensure_ascii=False))
+    text = "".join(line + "\n" for line in lines)
+    if output is None:
+        typer.echo(text, nl=False)
+    else:
+        _write_text(output, text)
+        console.print(f"wrote {len(lines)} tasks to {output}")
 
 
 @app.command()

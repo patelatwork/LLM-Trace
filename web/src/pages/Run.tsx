@@ -39,7 +39,7 @@ export function Run() {
             / task {task}
           </>
         ) : (
-          <Link to="/runs">Runs</Link>
+          <Link to="/runs">Traces</Link>
         )}
       </div>
       <div className="page-head">

@@ -11,7 +11,7 @@ import hashlib
 import json
 from collections.abc import Iterable, Mapping
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from uuid import NAMESPACE_URL, UUID, uuid5
 
 from pydantic import BaseModel, Field
@@ -19,10 +19,17 @@ from pydantic import BaseModel, Field
 from agenteval.tracing.hashing import canonical_json
 from agenteval.tracing.serialize import to_jsonable
 
+if TYPE_CHECKING:
+    from agenteval.config import Settings
+
 ID_KEYS = ("id", "task_id", "external_id")
 INPUT_KEYS = ("input", "inputs", "question", "prompt", "query")
 EXPECTED_KEYS = ("expected", "expected_output", "answer", "target", "reference", "output")
 _SUITE_NAMESPACE = uuid5(NAMESPACE_URL, "https://agenteval.dev/suite")
+# ``data="dataset:support"`` (or ``dataset:support@<version>``) loads a dataset stored in
+# the database, e.g. one imported in the web UI or with `agenteval datasets import`.
+DATASET_PREFIX = "dataset:"
+FORMATS = ("jsonl", "json", "csv")
 
 
 class SuiteFormatError(ValueError):
@@ -128,16 +135,39 @@ class Suite(BaseModel):
     ) -> Suite:
         """Load ``.jsonl``, ``.json`` (a list, or ``{"tasks": [...]}``) or ``.csv``."""
         path = Path(path)
-        records = _read_records(path)
-        description: str | None = None
+        return cls.from_parsed(
+            _read_records(path),
+            name=name,
+            default_name=path.stem,
+            version=version,
+            input_key=input_key,
+            expected_key=expected_key,
+            id_key=id_key,
+        )
+
+    @classmethod
+    def from_parsed(
+        cls,
+        records: Any,
+        *,
+        name: str | None = None,
+        default_name: str = "dataset",
+        version: str | None = None,
+        description: str | None = None,
+        input_key: str | None = None,
+        expected_key: str | None = None,
+        id_key: str | None = None,
+    ) -> Suite:
+        """Build a suite from :func:`parse_records` output. A JSON object's own ``name``,
+        ``version`` and ``description`` apply where the arguments leave them out."""
         if isinstance(records, Mapping):
             name = name or records.get("name")
             version = version or records.get("version")
-            description = records.get("description")
+            description = description or records.get("description")
             records = records.get("tasks", [])
         return cls.from_records(
             records,
-            name=name or path.stem,
+            name=name or default_name,
             version=version,
             description=description,
             input_key=input_key,
@@ -146,21 +176,34 @@ class Suite(BaseModel):
         )
 
 
-def load_suite(data: Suite | str | Path | Iterable[Any], *, name: str) -> Suite:
+def load_suite(
+    data: Suite | str | Path | Iterable[Any], *, name: str, settings: Settings | None = None
+) -> Suite:
     """Coerce whatever an :class:`~agenteval.evals.Eval` was given into a suite."""
     if isinstance(data, Suite):
         return data
+    if isinstance(data, str) and data.startswith(DATASET_PREFIX):
+        return load_dataset(data.removeprefix(DATASET_PREFIX), settings=settings)
     if isinstance(data, (str, Path)):
         return Suite.from_file(data)
     return Suite.from_records(data, name=name)
 
 
-def _read_records(path: Path) -> Any:
-    if not path.is_file():
-        raise SuiteFormatError(f"dataset file not found: {path}")
-    suffix = path.suffix.lower()
-    text = path.read_text(encoding="utf-8-sig")
-    if suffix == ".jsonl":
+def load_dataset(ref: str, *, settings: Settings | None = None) -> Suite:
+    """Load a stored dataset: ``"name"`` (its newest version) or ``"name@version"``."""
+    from agenteval.store.evals import open_eval_repository
+
+    name, _, version = ref.partition("@")
+    if not name:
+        raise SuiteFormatError("a dataset reference needs a name: 'dataset:<name>[@<version>]'")
+    return open_eval_repository(settings).load_dataset(name, version or None)
+
+
+def parse_records(text: str, fmt: str, *, source: str = "<data>") -> Any:
+    """Parse dataset text in one of :data:`FORMATS` into records (or a ``{"tasks": ...}``
+    mapping, for JSON)."""
+    text = text.removeprefix("\ufeff")
+    if fmt == "jsonl":
         records = []
         for lineno, line in enumerate(text.splitlines(), 1):
             if not line.strip():
@@ -168,19 +211,37 @@ def _read_records(path: Path) -> Any:
             try:
                 records.append(json.loads(line))
             except json.JSONDecodeError as exc:
-                raise SuiteFormatError(f"{path}:{lineno}: invalid JSON: {exc.msg}") from None
+                raise SuiteFormatError(f"{source}:{lineno}: invalid JSON: {exc.msg}") from None
         return records
-    if suffix == ".json":
+    if fmt == "json":
         try:
             data = json.loads(text)
         except json.JSONDecodeError as exc:
-            raise SuiteFormatError(f"{path}: invalid JSON: {exc}") from None
+            raise SuiteFormatError(f"{source}: invalid JSON: {exc}") from None
         if not isinstance(data, (list, dict)):
-            raise SuiteFormatError(f"{path}: expected a list of tasks or an object with 'tasks'")
+            raise SuiteFormatError(f"{source}: expected a list of tasks or an object with 'tasks'")
         return data
-    if suffix == ".csv":
+    if fmt == "csv":
         return list(csv.DictReader(text.splitlines()))
-    raise SuiteFormatError(f"unsupported dataset format {suffix!r}; use .jsonl, .json or .csv")
+    raise SuiteFormatError(f"unsupported dataset format {fmt!r}; use .jsonl, .json or .csv")
+
+
+def format_of(filename: str) -> str:
+    """The dataset format a file name implies (``.jsonl``, ``.json`` or ``.csv``)."""
+    suffix = Path(filename).suffix.lower().lstrip(".")
+    if suffix not in FORMATS:
+        raise SuiteFormatError(
+            f"unsupported dataset format {('.' + suffix) if suffix else filename!r}; "
+            "use .jsonl, .json or .csv"
+        )
+    return suffix
+
+
+def _read_records(path: Path) -> Any:
+    if not path.is_file():
+        raise SuiteFormatError(f"dataset file not found: {path}")
+    fmt = format_of(path.name)
+    return parse_records(path.read_text(encoding="utf-8-sig"), fmt, source=str(path))
 
 
 def _to_task(

@@ -40,13 +40,20 @@ export function Experiment() {
   return (
     <>
       <div className="crumbs">
-        <Link to="/">Experiments</Link> / {data.name}
+        <Link to="/experiments">Experiments</Link> / {data.name}
       </div>
       <div className="page-head">
         <h1>{data.name}</h1>
         <span className="mono muted small">{data.id}</span>
         <span className="sub small">
-          {when(data.created_at)} · suite {data.suite_name}
+          {when(data.created_at)} · dataset{" "}
+          {data.suite_name ? (
+            <Link to={`/datasets/${encodeURIComponent(data.suite_name)}?version=${encodeURIComponent(data.suite_version ?? "")}`}>
+              {data.suite_name}
+            </Link>
+          ) : (
+            "–"
+          )}
           {data.suite_version ? `@${data.suite_version.slice(0, 12)}` : ""}
           {data.git_sha ? ` · git ${data.git_sha.slice(0, 7)}${data.config.git_dirty === true ? " (dirty)" : ""}` : ""}
         </span>
