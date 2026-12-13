@@ -6,7 +6,7 @@ import json
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 from uuid import UUID
 
 from sqlalchemy import delete, func, select
@@ -356,7 +356,7 @@ class EvalRepository:
             query = query.where(Suite.name == name)
         with self._sessions() as session:
             rows: Sequence[tuple[Suite, int | None, int | None, datetime | None]] = [
-                tuple(row)  # type: ignore[misc]
+                cast("tuple[Suite, int | None, int | None, datetime | None]", tuple(row))
                 for row in session.execute(query).all()
             ]
         return [
